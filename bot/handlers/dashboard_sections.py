@@ -5,6 +5,7 @@ from telegram.ext import ContextTypes
 from bot.config import settings
 from bot.handlers.dashboard import back_keyboard, get_dynamic_setting, set_dynamic_setting
 from bot.utils.permissions import ROLE_LEVELS, get_member_record, is_owner, log_moderation_action
+from bot.utils.ui_helper import smart_render
 
 
 async def dispatch_dashboard_section(
@@ -42,7 +43,7 @@ async def dispatch_dashboard_section(
             f"<b>Anggota Terbaru:</b>\n" + "\n".join(recent_lines) + "\n\n"
             "Klik tombol di bawah untuk memperbaiki nama atau bio anggota yang typo:"
         )
-        await query.edit_message_text(text, reply_markup=back_keyboard(buttons), parse_mode="HTML")
+        await smart_render(query, context, text, back_keyboard(buttons))
 
     elif action in ("dash:fix_name_prompt", "dash:fix_bio_prompt"):
         field_type = "name" if action == "dash:fix_name_prompt" else "bio"
@@ -51,14 +52,13 @@ async def dispatch_dashboard_section(
         await query.answer()
         kb = InlineKeyboardMarkup([[InlineKeyboardButton("✖ Batal", callback_data="dash:cancel_input")]])
         contoh_val = "Damian Vance" if field_type == "name" else "Anggota aktif divisi utama."
-        await query.edit_message_text(
+        text = (
             f"<b>✏️ PERBAIKI TYPO {label_indo}</b>\n\n"
             f"Kirim pesan dengan format:\n"
             f"<code>{settings.member_id_prefix}-0002 | Isi {label_indo.title()} Baru</code>\n\n"
-            f"Contoh:\n<code>{settings.member_id_prefix}-0002 | {contoh_val}</code>",
-            reply_markup=kb,
-            parse_mode="HTML",
+            f"Contoh:\n<code>{settings.member_id_prefix}-0002 | {contoh_val}</code>"
         )
+        await smart_render(query, context, text, kb)
 
     # 02. STAFF & TAMBAH ADMIN / SET ROLE
     elif action == "dash:staff":
@@ -80,9 +80,9 @@ async def dispatch_dashboard_section(
         text = (
             f"<b>👑 JAJARAN STAFF &amp; ADMIN</b>\n\n"
             + "\n".join(staff_lines)
-            + "\n\nKlik tombol di bawah untuk mengangkat admin baru atau mengganti jabatan:"
+            + "\n\nKlik tombol di bawah untuk menetapkan Founder, Admin, atau mengganti jabatan:"
         )
-        await query.edit_message_text(text, reply_markup=back_keyboard(buttons), parse_mode="HTML")
+        await smart_render(query, context, text, back_keyboard(buttons))
 
     elif action == "dash:pick_role_user":
         await query.answer()
@@ -98,10 +98,11 @@ async def dispatch_dashboard_section(
             settings.owner_id,
         )
         if not members_rows:
-            await query.edit_message_text(
-                "Belum ada anggota lain yang terdaftar.",
-                reply_markup=back_keyboard(),
-                parse_mode="HTML",
+            await smart_render(
+                query,
+                context,
+                "Belum ada anggota lain yang terdaftar. Minta anggota ketik /register terlebih dahulu.",
+                back_keyboard(),
             )
             return
 
@@ -114,10 +115,11 @@ async def dispatch_dashboard_section(
             ]
             for m in members_rows
         ]
-        await query.edit_message_text(
+        await smart_render(
+            query,
+            context,
             "<b>👑 PILIH ANGGOTA UNTUK ATUR JABATAN</b>\n\nKlik salah satu anggota di bawah ini:",
-            reply_markup=back_keyboard(user_buttons),
-            parse_mode="HTML",
+            back_keyboard(user_buttons),
         )
 
     elif action.startswith("dash:select_role:"):
@@ -133,10 +135,17 @@ async def dispatch_dashboard_section(
             target_db_id,
         )
         if not target_row:
-            await query.edit_message_text("Anggota tidak ditemukan.", reply_markup=back_keyboard())
+            await smart_render(query, context, "Anggota tidak ditemukan.", back_keyboard())
             return
 
-        assignable_roles = ["Co-Founder", "Head Administrator", "Administrator", "Moderator", "Member"]
+        assignable_roles = [
+            "Founder",
+            "Co-Founder",
+            "Head Administrator",
+            "Administrator",
+            "Moderator",
+            "Member",
+        ]
         role_buttons = [
             [
                 InlineKeyboardButton(
@@ -146,14 +155,13 @@ async def dispatch_dashboard_section(
             ]
             for rname in assignable_roles
         ]
-        await query.edit_message_text(
+        text = (
             f"<b>👑 TETAPKAN JABATAN BARU</b>\n\n"
             f"• Target: <code>{target_row['member_code']}</code> (<b>{html.escape(target_row['display_name'])}</b>)\n"
             f"• Jabatan Saat Ini: <b>{html.escape(target_row['role_name'])}</b>\n\n"
-            "Pilih jabatan baru di bawah ini:",
-            reply_markup=back_keyboard(role_buttons),
-            parse_mode="HTML",
+            "Pilih jabatan baru di bawah ini:"
         )
+        await smart_render(query, context, text, back_keyboard(role_buttons))
 
     elif action.startswith("dash:apply_role:"):
         parts = action.split(":", 3)
@@ -190,13 +198,12 @@ async def dispatch_dashboard_section(
             details=f"{target_row['member_code']} -> {new_role}",
         )
         await query.answer(f"Jabatan diubah menjadi {new_role}!")
-        await query.edit_message_text(
+        text = (
             f"<b>✅ JABATAN BERHASIL DIPERBARUI</b>\n\n"
             f"• Anggota: <code>{target_row['member_code']}</code> (<b>{html.escape(target_row['display_name'])}</b>)\n"
-            f"• Jabatan Baru: <b>{html.escape(new_role)}</b>",
-            reply_markup=back_keyboard(),
-            parse_mode="HTML",
+            f"• Jabatan Baru: <b>{html.escape(new_role)}</b>"
         )
+        await smart_render(query, context, text, back_keyboard())
 
     # 03. MODERATION & REPORT RESOLUTION
     elif action == "dash:mod_center" or action.startswith("dash:rep_"):
@@ -204,7 +211,7 @@ async def dispatch_dashboard_section(
 
     # 04. FORBIDDEN WORDS FILTER
     elif action in ("dash:filter_center", "dash:toggle_filter", "dash:toggle_antilink", "dash:toggle_autodel") or action.startswith("dash:set_lvl:"):
-        await _handle_filter_section(query, conn, action)
+        await _handle_filter_section(query, context, conn, action)
 
     # 05–11. WARNINGS, EVENTS, ANNOUNCEMENTS, ANALYTICS, CONFIG, LOGS, DICTIONARY
     else:
@@ -287,10 +294,10 @@ async def _handle_mod_section(query: CallbackQuery, context: ContextTypes.DEFAUL
         f"• Member Restricted / Banned: <b>{restricted_cnt}</b>\n\n"
         f"<b>Daftar Laporan Masuk:</b>\n" + "\n".join(rep_lines)
     )
-    await query.edit_message_text(text, reply_markup=back_keyboard(action_buttons), parse_mode="HTML")
+    await smart_render(query, context, text, back_keyboard(action_buttons))
 
 
-async def _handle_filter_section(query: CallbackQuery, conn, action: str) -> None:
+async def _handle_filter_section(query: CallbackQuery, context: ContextTypes.DEFAULT_TYPE, conn, action: str) -> None:
     if action == "dash:toggle_filter":
         nxt = "off" if await get_dynamic_setting(conn, "filter_enabled") == "on" else "on"
         await set_dynamic_setting(conn, "filter_enabled", nxt)
@@ -338,7 +345,7 @@ async def _handle_filter_section(query: CallbackQuery, conn, action: str) -> Non
         f"• Total Kata Terdaftar: <b>{total_words}</b>\n\n"
         "<i>Tambah kata massal: /importwords | Tambah satuan: /addword</i>"
     )
-    await query.edit_message_text(text, reply_markup=back_keyboard(buttons), parse_mode="HTML")
+    await smart_render(query, context, text, back_keyboard(buttons))
 
 
 async def _handle_info_and_config_sections(
@@ -361,11 +368,7 @@ async def _handle_info_and_config_sections(
             f"• <code>{r['member_code']}</code> {html.escape(r['display_name'])} — <b>{r['warn_cnt']}/{settings.max_warnings}</b>"
             for r in rows
         ] or ["• Tidak ada warning aktif."]
-        await query.edit_message_text(
-            f"<b>⚠️ DAFTAR WARNING AKTIF</b>\n\n" + "\n".join(lines),
-            reply_markup=back_keyboard(),
-            parse_mode="HTML",
-        )
+        await smart_render(query, context, f"<b>⚠️ DAFTAR WARNING AKTIF</b>\n\n" + "\n".join(lines), back_keyboard())
 
     elif action == "dash:events":
         await query.answer()
@@ -377,21 +380,15 @@ async def _handle_info_and_config_sections(
             """
         )
         lines = [f"• <b>#{r['id']}</b> {html.escape(r['title'])} — Hadir: <b>{r['hadir']}</b>" for r in rows] or ["• Belum ada event."]
-        await query.edit_message_text(
-            f"<b>📅 MANAJEMEN EVENT</b>\n\n" + "\n".join(lines) + "\n\n<i>Buat: /event YYYY-MM-DD HH:MM | Judul | Deskripsi</i>",
-            reply_markup=back_keyboard(),
-            parse_mode="HTML",
-        )
+        text = f"<b>📅 MANAJEMEN EVENT</b>\n\n" + "\n".join(lines) + "\n\n<i>Buat: /event YYYY-MM-DD HH:MM | Judul | Deskripsi</i>"
+        await smart_render(query, context, text, back_keyboard())
 
     elif action == "dash:announcements":
         await query.answer()
         rows = await conn.fetch("SELECT id, title, created_at FROM announcements ORDER BY id DESC LIMIT 5")
         lines = [f"• <b>#{r['id']}</b> [{r['created_at'].strftime('%d/%m')}] {html.escape(r['title'])}" for r in rows] or ["• Belum ada pengumuman."]
-        await query.edit_message_text(
-            f"<b>📢 PUSAT PENGUMUMAN</b>\n\n" + "\n".join(lines) + "\n\n<i>Grup: /announcement Judul | Isi\nDM Massal: /broadcast Isi</i>",
-            reply_markup=back_keyboard(),
-            parse_mode="HTML",
-        )
+        text = f"<b>📢 PUSAT PENGUMUMAN</b>\n\n" + "\n".join(lines) + "\n\n<i>Grup: /announcement Judul | Isi\nDM Massal: /broadcast Isi</i>"
+        await smart_render(query, context, text, back_keyboard())
 
     elif action == "dash:analytics":
         await query.answer()
@@ -399,15 +396,14 @@ async def _handle_info_and_config_sections(
         m_cnt = await conn.fetchval("SELECT COALESCE(SUM(message_count), 0) FROM users")
         c_cnt = await conn.fetchval("SELECT COUNT(*) FROM characters")
         f_cnt = await conn.fetchval("SELECT COUNT(*) FROM faceclaims")
-        await query.edit_message_text(
+        text = (
             f"<b>📊 STATISTIK CIRCLE</b>\n\n"
             f"• Total Member: <b>{u_cnt}</b>\n"
             f"• Total Pesan Tercatat: <b>{m_cnt:,}</b>\n"
             f"• Karakter RP Terdaftar: <b>{c_cnt}</b>\n"
-            f"• Face Claim Terkunci: <b>{f_cnt}</b>",
-            reply_markup=back_keyboard(),
-            parse_mode="HTML",
+            f"• Face Claim Terkunci: <b>{f_cnt}</b>"
         )
+        await smart_render(query, context, text, back_keyboard())
 
     elif action == "dash:backup_now" and query.from_user:
         from main import build_database_backup_buffer
@@ -454,16 +450,15 @@ async def _handle_info_and_config_sections(
             ],
             [InlineKeyboardButton("📥 Backup Database ke PM Sekarang", callback_data="dash:backup_now")],
         ]
-        await query.edit_message_text(
+        text = (
             f"<b>⚙️ OTOMASI &amp; PENGATURAN SISTEM</b>\n\n"
             f"• Verification Gate: <b>{vg.upper()}</b>\n"
             f"• Auto Daily Briefing (08:00): <b>{ad.upper()}</b>\n"
             f"• Auto Weekly Backup (Minggu → PM): <b>{ab.upper()}</b>\n"
             f"• Batas Hari Inaktif: <b>{inact} hari</b>\n"
-            f"• Zona Waktu: <code>{settings.timezone}</code>",
-            reply_markup=back_keyboard(buttons),
-            parse_mode="HTML",
+            f"• Zona Waktu: <code>{settings.timezone}</code>"
         )
+        await smart_render(query, context, text, back_keyboard(buttons))
 
     elif action == "dash:logs":
         await query.answer()
@@ -472,15 +467,11 @@ async def _handle_info_and_config_sections(
             f"• [{r['created_at'].strftime('%d/%m %H:%M')}] <b>{r['action']}</b>\n  <i>{html.escape((r['details'] or '-')[:70])}</i>"
             for r in rows
         ] or ["• Belum ada log aktivitas."]
-        await query.edit_message_text(
-            f"<b>📜 LOG AUDIT SISTEM</b>\n\n" + "\n".join(lines),
-            reply_markup=back_keyboard(),
-            parse_mode="HTML",
-        )
+        await smart_render(query, context, f"<b>📜 LOG AUDIT SISTEM</b>\n\n" + "\n".join(lines), back_keyboard())
 
     elif action == "dash:dictionary":
         await query.answer()
-        await query.edit_message_text(
+        text = (
             f"<b>📚 KAMUS &amp; PANDUAN ADMIN {settings.circle_name}</b>\n\n"
             "<b>1. Hierarki Jabatan (Role):</b>\n"
             "• <b>Founder &amp; Co-Founder</b> — Pemegang kendali tertinggi &amp; pemilik bot (LEVEL 1–2).\n"
@@ -492,7 +483,6 @@ async def _handle_info_and_config_sections(
             "• Setiap hari Minggu pukul 00:00 WIB, bot otomatis mengekspor seluruh 12 tabel database ke file JSON dan mengirimkannya langsung ke PM akun Co-Founder (<code>OWNER_ID</code>).\n\n"
             "<b>3. Tombol &amp; Perintah Penting:</b>\n"
             "• <b>Fix Typo Profile</b> — Ubah nama/bio member yang salah ketik (atau <code>/fixprofile</code>).\n"
-            "• <b>Tambah Admin / Set Role</b> — Angkat/ubah jabatan via tombol atau <code>/addadmin</code> &amp; <code>/setrole</code>.",
-            reply_markup=back_keyboard(),
-            parse_mode="HTML",
+            "• <b>Tambah Admin / Set Role</b> — Tetapkan Founder, Admin, atau ubah jabatan via tombol atau <code>/setrole</code>."
         )
+        await smart_render(query, context, text, back_keyboard())
