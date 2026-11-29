@@ -23,7 +23,7 @@ def _is_staff_record(tg_id: int, record: dict | None) -> bool:
 def build_member_hub_keyboard(is_staff: bool = False) -> InlineKeyboardMarkup:
     rows = [
         [
-            InlineKeyboardButton("🪪 My Card", callback_data="mem:card"),
+            InlineKeyboardButton("🪪 My VIP Card", callback_data="mem:card"),
             InlineKeyboardButton("👤 My Profile", callback_data="mem:profile"),
         ],
         [
@@ -36,7 +36,7 @@ def build_member_hub_keyboard(is_staff: bool = False) -> InlineKeyboardMarkup:
         ],
         [
             InlineKeyboardButton("📜 Circle Rules", callback_data="mem:rules"),
-            InlineKeyboardButton("📖 Command List", callback_data="mem:help"),
+            InlineKeyboardButton("📚 Kamus & Panduan", callback_data="mem:dict_1"),
         ],
     ]
     if is_staff:
@@ -52,6 +52,9 @@ def build_profile_keyboard(is_staff: bool = False) -> InlineKeyboardMarkup:
         ],
         [
             InlineKeyboardButton("🔄 Refresh Card", callback_data="mem:card"),
+            InlineKeyboardButton("📚 Kamus", callback_data="mem:dict_1"),
+        ],
+        [
             InlineKeyboardButton("🏠 Main Menu", callback_data="mem:home"),
         ],
     ]
@@ -89,8 +92,7 @@ async def _format_profile_caption(record: dict, warning_count: int, char_name: s
     join_str = record["joined_at"].strftime("%d %b %Y")
     char_line = f"• RP Character: <b>{html.escape(char_name)}</b>\n" if char_name else ""
     return (
-        f"<b>[{settings.circle_name} — MEMBER DOSSIER]</b>\n"
-        f"━━━━━━━━━━━━━━━━━━━━\n"
+        f"<b>{settings.circle_name} • MEMBER DOSSIER</b>\n\n"
         f"• ID: <code>{record['member_code']}</code>\n"
         f"• Name: <b>{html.escape(record['display_name'])}</b>\n"
         f"• Username: {username_str}\n"
@@ -112,8 +114,8 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if record:
         is_staff = _is_staff_record(tg_user.id, dict(record))
         text = (
-            f"<b>{settings.circle_name} — CENTRAL HUB</b>\n"
-            f"One circle. One standard. No unnecessary noise.\n\n"
+            f"<b>{settings.circle_name} • CENTRAL HUB</b>\n"
+            f"<i>One circle. One standard. No unnecessary noise.</i>\n\n"
             f"• ID: <code>{record['member_code']}</code>\n"
             f"• Name: <b>{html.escape(record['display_name'])}</b>\n"
             f"• Clearance: <b>{html.escape(record['role_name'])}</b>\n\n"
@@ -126,13 +128,16 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         )
     else:
         kb = InlineKeyboardMarkup(
-            [[InlineKeyboardButton("🪪 Register Sekarang (Auto-ID)", callback_data="mem:quick_register")]]
+            [
+                [InlineKeyboardButton("🪪 Register Sekarang (Auto-ID)", callback_data="mem:quick_register")],
+                [InlineKeyboardButton("📚 Kamus & Panduan Sistem", callback_data="mem:dict_public")],
+            ]
         )
         text = (
-            f"<b>{settings.circle_name} — CENTRAL SYSTEM</b>\n"
-            f"One circle. One standard. No unnecessary noise.\n\n"
-            "Identitas lu belum terdaftar.\n"
-            "Klik tombol di bawah untuk daftar instan pakai nama Telegram lu, "
+            f"<b>{settings.circle_name} • CENTRAL SYSTEM</b>\n"
+            f"<i>One circle. One standard. No unnecessary noise.</i>\n\n"
+            "Identitas lu belum terdaftar di sistem.\n"
+            "Klik tombol di bawah untuk daftar instan memakai nama Telegram lu, "
             "atau ketik <code>/register [Nama Panggilan]</code>."
         )
         await update.message.reply_text(text, reply_markup=kb, parse_mode="HTML")
@@ -143,27 +148,32 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
 
     text = (
-        f"<b>{settings.circle_name} — COMMAND &amp; BUTTON DIRECTORY</b>\n\n"
-        "<b>01. MEMBER &amp; PROFILE</b>\n"
-        "/start | /register [nama] | /profile | /card [target]\n"
-        "/member | /whois [target] | /setname | /setbio | /id | /leave\n\n"
-        "<b>02. ADMIN &amp; MODERATION</b>\n"
-        "/dashboard — Panel Tombol Kontrol Penuh (PC Bot)\n"
-        "/addadmin [target] | /setrole [target] [role]\n"
-        "/fixprofile [target] [name/bio] [isi baru]\n"
-        "/warn | /unwarn | /mute | /unmute | /kick | /ban | /unban\n"
-        "/purge | /pin | /lock | /unlock | /slowmode | /report | /logs\n\n"
-        "<b>03. FORBIDDEN WORDS FILTER</b>\n"
-        "/filter | /filterstatus | /badwords | /importwords\n"
-        "/addword | /delword | /wordlist | /filterlevel | /filteraction\n\n"
-        "<b>04 &amp; 05. CIRCLE &amp; SOCIAL</b>\n"
-        "/rules | /setrules | /announcement | /broadcast | /event | /events\n"
-        "/daily | /question | /truth | /dare | /poll | /vote | /confess | /quote | /rank | /top\n\n"
-        "<b>06. ROLEPLAY SYSTEM</b>\n"
-        "/character | /mycharacter | /claim | /unclaim | /claims\n"
-        "/plot | /looking | /starter | /scene | /relationship | /startscene | /endscene"
+        f"<b>{settings.circle_name} • PANDUAN SINGKAT</b>\n\n"
+        "<b>01. Identitas &amp; VIP Card</b>\n"
+        "• /start — Buka Menu Utama (Tombol)\n"
+        "• /register [nama] — Daftar &amp; cetak VIP Card\n"
+        "• /profile — Lihat profil &amp; VIP Card\n"
+        "• /card [target] — Lihat kartu anggota lain\n"
+        "• /member — Daftar seluruh anggota\n"
+        "• /whois [target] — Cek detail anggota\n"
+        "• /setname [nama] | /setbio [bio] — Ubah profil\n\n"
+        "<b>02. Roleplay &amp; Sosial</b>\n"
+        "• /character Nama | Bio — Buat karakter RP\n"
+        "• /mycharacter — Lihat sheet karakter\n"
+        "• /claim [nama] | /claims — Klaim &amp; daftar face claim\n"
+        "• /plot | /looking | /starter | /scene | /relationship\n"
+        "• /startscene | /endscene — Rekam &amp; ekspor transkrip RP\n"
+        "• /daily | /question | /truth | /dare | /confess | /rank | /top\n\n"
+        "<b>03. Circle &amp; Admin</b>\n"
+        "• /rules | /events | /attendance | /suggest | /report\n"
+        "• /dashboard — Buka Panel Kontrol Admin"
     )
-    kb = InlineKeyboardMarkup([[InlineKeyboardButton("🏠 Kembali ke Main Menu", callback_data="mem:home")]])
+    kb = InlineKeyboardMarkup(
+        [
+            [InlineKeyboardButton("📚 Buka Kamus Lengkap", callback_data="mem:dict_1")],
+            [InlineKeyboardButton("🏠 Kembali ke Main Menu", callback_data="mem:home")],
+        ]
+    )
     await update.message.reply_text(text, reply_markup=kb, parse_mode="HTML")
 
 
@@ -222,7 +232,7 @@ async def register_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     )
 
     caption = (
-        f"<b>[{settings.circle_name} — CREDENTIAL ISSUED]</b>\n"
+        f"<b>{settings.circle_name} • CREDENTIAL ISSUED</b>\n\n"
         f"• ID: <code>{member_code}</code>\n"
         f"• Name: <b>{html.escape(display_name)}</b>\n"
         f"• Role: <b>{role_name}</b>"
@@ -289,7 +299,7 @@ async def card_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_photo(
         photo=card_image,
         caption=(
-            f"<b>[{settings.circle_name} — VIP CARD]</b>\n"
+            f"<b>{settings.circle_name} • VIP CARD</b>\n"
             f"<code>{target_dict['member_code']}</code> • <b>{html.escape(target_dict['role_name'])}</b>"
         ),
         reply_markup=kb,
@@ -305,6 +315,24 @@ async def member_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
     tg_user = query.from_user
     action = query.data
+
+    # Kamus publik untuk user yang belum sempat /register
+    if action == "mem:dict_public":
+        await query.answer()
+        kb = InlineKeyboardMarkup(
+            [[InlineKeyboardButton("🪪 Register Sekarang", callback_data="mem:quick_register")]]
+        )
+        await query.edit_message_text(
+            f"<b>📚 KAMUS SINGKAT {settings.circle_name}</b>\n\n"
+            "• <b>Member ID</b> — Kode identitas unik resmi anggota (contoh: <code>RTH-0001</code>).\n"
+            "• <b>VIP Card</b> — Kartu identitas digital otomatis berisi foto profil Telegram, nama, role, dan bio.\n"
+            "• <b>Clearance / Role</b> — Tingkatan jabatan dari Member hingga Founder.\n"
+            "• <b>Face Claim (FC)</b> — Klaim visual karakter roleplay agar tidak dipakai ganda oleh anggota lain.\n\n"
+            "Klik tombol di bawah untuk mendaftar dan mencetak kartu lu:",
+            reply_markup=kb,
+            parse_mode="HTML",
+        )
+        return
 
     # Quick Register via tombol di /start
     if action == "mem:quick_register":
@@ -343,8 +371,9 @@ async def member_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             await query.message.reply_photo(
                 photo=card_img,
                 caption=(
-                    f"<b>[{settings.circle_name} — CREDENTIAL ISSUED]</b>\n"
-                    f"ID: <code>{member_code}</code> • Name: <b>{html.escape(display_name)}</b>"
+                    f"<b>{settings.circle_name} • CREDENTIAL ISSUED</b>\n\n"
+                    f"• ID: <code>{member_code}</code>\n"
+                    f"• Name: <b>{html.escape(display_name)}</b>"
                 ),
                 reply_markup=build_profile_keyboard(_is_staff_record(tg_user.id, dict(new_rec))),
                 parse_mode="HTML",
@@ -363,7 +392,7 @@ async def member_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         context.user_data.pop("mem_awaiting", None)
         await query.answer("Dibatalkan.")
         await query.edit_message_text(
-            f"<b>{settings.circle_name} — CENTRAL HUB</b>\nPilih menu di bawah ini:",
+            f"<b>{settings.circle_name} • CENTRAL HUB</b>\n\nPilih menu di bawah ini:",
             reply_markup=build_member_hub_keyboard(is_staff=is_staff),
             parse_mode="HTML",
         )
@@ -372,7 +401,7 @@ async def member_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     if action == "mem:home":
         await query.answer()
         text = (
-            f"<b>{settings.circle_name} — CENTRAL HUB</b>\n"
+            f"<b>{settings.circle_name} • CENTRAL HUB</b>\n\n"
             f"• ID: <code>{rec_dict['member_code']}</code>\n"
             f"• Name: <b>{html.escape(rec_dict['display_name'])}</b>\n"
             f"• Clearance: <b>{html.escape(rec_dict['role_name'])}</b>\n\n"
@@ -393,7 +422,7 @@ async def member_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         return
 
     if action in ("mem:card", "mem:profile"):
-        await query.answer("Memuat kartu VIP...")
+        await query.answer("Memuat VIP Card...")
         if db.POOL is None or not query.message:
             return
         async with db.POOL.acquire() as conn:
@@ -418,10 +447,9 @@ async def member_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         context.user_data["mem_awaiting"] = "name"
         await query.answer()
         kb = InlineKeyboardMarkup([[InlineKeyboardButton("✖ Batal", callback_data="mem:cancel_input")]])
-        msg_target = query.message
-        if msg_target:
-            await msg_target.reply_text(
-                f"<b>[EDIT DISPLAY NAME — {rec_dict['member_code']}]</b>\n"
+        if query.message:
+            await query.message.reply_text(
+                f"<b>✏️ EDIT DISPLAY NAME ({rec_dict['member_code']})</b>\n\n"
                 "Ketik dan kirim nama baru lu sekarang (maksimal 64 karakter):",
                 reply_markup=kb,
                 parse_mode="HTML",
@@ -432,10 +460,9 @@ async def member_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         context.user_data["mem_awaiting"] = "bio"
         await query.answer()
         kb = InlineKeyboardMarkup([[InlineKeyboardButton("✖ Batal", callback_data="mem:cancel_input")]])
-        msg_target = query.message
-        if msg_target:
-            await msg_target.reply_text(
-                f"<b>[EDIT BIO — {rec_dict['member_code']}]</b>\n"
+        if query.message:
+            await query.message.reply_text(
+                f"<b>📝 EDIT BIO ({rec_dict['member_code']})</b>\n\n"
                 "Ketik dan kirim bio baru lu sekarang (maksimal 250 karakter):",
                 reply_markup=kb,
                 parse_mode="HTML",
@@ -458,10 +485,10 @@ async def member_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                 LIMIT 40
                 """
             )
-        lines = [f"<b>[{settings.circle_name} — ROSTER ({len(rows)})]</b>\n"]
+        lines = [f"<b>📋 MEMBER ROSTER ({len(rows)})</b>\n"]
         for r in rows:
             lines.append(
-                f"<code>{r['member_code']}</code> • <b>{html.escape(r['display_name'])}</b> [{r['role_name']}]"
+                f"• <code>{r['member_code']}</code> <b>{html.escape(r['display_name'])}</b> — {r['role_name']}"
             )
         kb = InlineKeyboardMarkup([[InlineKeyboardButton("🏠 Main Menu", callback_data="mem:home")]])
         await query.message.reply_text("\n".join(lines), reply_markup=kb, parse_mode="HTML")
@@ -474,18 +501,25 @@ async def member_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         async with db.POOL.acquire() as conn:
             char = await conn.fetchrow("SELECT char_name, bio FROM characters WHERE user_id = $1", rec_dict["id"])
             fc = await conn.fetchval("SELECT face_name FROM faceclaims WHERE user_id = $1", rec_dict["id"])
-        kb = InlineKeyboardMarkup([[InlineKeyboardButton("🏠 Main Menu", callback_data="mem:home")]])
+        kb = InlineKeyboardMarkup(
+            [
+                [InlineKeyboardButton("📚 Panduan Roleplay", callback_data="mem:dict_2")],
+                [InlineKeyboardButton("🏠 Main Menu", callback_data="mem:home")],
+            ]
+        )
         if not char:
             await query.message.reply_text(
-                "Lu belum punya karakter RP.\nKetik: <code>/character Nama Karakter | Bio Singkat</code>",
+                "<b>🎭 KARAKTER ROLEPLAY</b>\n\n"
+                "Lu belum membuat karakter RP.\n"
+                "Ketik: <code>/character Nama Karakter | Bio Singkat</code>",
                 reply_markup=kb,
                 parse_mode="HTML",
             )
         else:
             await query.message.reply_text(
-                f"<b>[{settings.circle_name} — RP DOSSIER]</b>\n"
+                f"<b>🎭 DOSSIER KARAKTER RP</b>\n\n"
                 f"• Character: <b>{html.escape(char['char_name'])}</b>\n"
-                f"• Face Claim: <b>{html.escape(fc or 'Unclaimed')}</b>\n"
+                f"• Face Claim: <b>{html.escape(fc or 'Belum diklaim')}</b>\n"
                 f"• Bio: <i>{html.escape(char['bio'] or '-')}</i>",
                 reply_markup=kb,
                 parse_mode="HTML",
@@ -500,29 +534,71 @@ async def member_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             rules_text = await conn.fetchval("SELECT value FROM bot_settings WHERE key = 'circle_rules'")
         kb = InlineKeyboardMarkup([[InlineKeyboardButton("🏠 Main Menu", callback_data="mem:home")]])
         await query.message.reply_text(
-            f"<b>[{settings.circle_name} — CIRCLE RULES]</b>\n\n"
-            f"{html.escape(rules_text or '1. Jaga etika.\n2. Hormati seluruh anggota.\n3. Ikuti arahan staff.')}",
+            f"<b>📜 PERATURAN RESMI {settings.circle_name}</b>\n\n"
+            f"{html.escape(rules_text or '1. Jaga etika dan saling menghormati.\n2. Dilarang spam, tautan liar, atau kata kasar.\n3. Ikuti arahan jajaran staff.')}",
             reply_markup=kb,
             parse_mode="HTML",
         )
         return
 
-    if action == "mem:help":
+    # ==========================================================================
+    # KAMUS & PANDUAN LENGKAP (2 HALAMAN NAVIGASI TOMBOL)
+    # ==========================================================================
+    if action == "mem:dict_1":
         await query.answer()
-        if not query.message:
-            return
-        kb = InlineKeyboardMarkup([[InlineKeyboardButton("🏠 Main Menu", callback_data="mem:home")]])
-        await query.message.reply_text(
-            f"<b>{settings.circle_name} — QUICK COMMANDS</b>\n\n"
-            "• <code>/start</code> — Buka Menu Utama (Tombol)\n"
-            "• <code>/profile</code> — Lihat Dossier &amp; VIP Card\n"
-            "• <code>/card [target]</code> — Cetak VIP Card Anggota\n"
-            "• <code>/character Nama | Bio</code> — Set Karakter RP\n"
-            "• <code>/claim [Nama]</code> — Klaim Face Claim\n"
-            "• <code>/dashboard</code> — Buka Panel Admin (Staff)",
-            reply_markup=kb,
-            parse_mode="HTML",
+        kb = InlineKeyboardMarkup(
+            [
+                [InlineKeyboardButton("Halaman 2: Roleplay & Sosial »", callback_data="mem:dict_2")],
+                [InlineKeyboardButton("🏠 Main Menu", callback_data="mem:home")],
+            ]
         )
+        text = (
+            f"<b>📚 KAMUS &amp; PANDUAN (1/2) — IDENTITAS &amp; ATURAN</b>\n\n"
+            "<b>1. Istilah Sistem:</b>\n"
+            "• <b>Member ID</b> — Kode identitas unik resmi anggota (contoh: <code>RTH-0001</code>).\n"
+            "• <b>VIP Card</b> — Kartu identitas digital otomatis berisi foto profil Telegram, nama, role, dan bio.\n"
+            "• <b>Clearance</b> — Tingkatan jabatan (Member, Moderator, Administrator, Head Admin, Co-Founder, Founder).\n"
+            "• <b>Warning</b> — Poin pelanggaran otomatis/manual. Jika mencapai batas maksimal, akun akan ditinjau atau dibatasi.\n\n"
+            "<b>2. Perintah Profil &amp; Umum:</b>\n"
+            "• <code>/start</code> — Membuka pusat tombol utama.\n"
+            "• <code>/profile</code> — Menampilkan VIP Card dan statistik pesan.\n"
+            "• <code>/card @user</code> — Mencetak VIP Card milik anggota lain.\n"
+            "• <code>/whois @user</code> — Melihat informasi lengkap anggota.\n"
+            "• <code>/report [alasan]</code> — Balas pesan pelanggar untuk melapor ke staff."
+        )
+        if query.message and query.message.photo:
+            await query.message.reply_text(text, reply_markup=kb, parse_mode="HTML")
+        else:
+            await query.edit_message_text(text, reply_markup=kb, parse_mode="HTML")
+        return
+
+    if action == "mem:dict_2":
+        await query.answer()
+        kb = InlineKeyboardMarkup(
+            [
+                [InlineKeyboardButton("« Halaman 1: Identitas & Aturan", callback_data="mem:dict_1")],
+                [InlineKeyboardButton("🏠 Main Menu", callback_data="mem:home")],
+            ]
+        )
+        text = (
+            f"<b>📚 KAMUS &amp; PANDUAN (2/2) — ROLEPLAY &amp; SOSIAL</b>\n\n"
+            "<b>1. Istilah Roleplay:</b>\n"
+            "• <b>Character Sheet</b> — Identitas karakter fiksi yang lu mainkan (otomatis muncul di VIP Card).\n"
+            "• <b>Face Claim (FC)</b> — Klaim visual/wajah karakter agar tidak ada dua anggota memakai visual yang sama.\n"
+            "• <b>Scene Recorder</b> — Fitur perekam sesi RP otomatis yang hasil akhirnya bisa diunduh sebagai file teks <code>.txt</code>.\n\n"
+            "<b>2. Perintah Roleplay &amp; Interaksi:</b>\n"
+            "• <code>/character Nama | Bio</code> — Membuat atau mengubah karakter RP.\n"
+            "• <code>/claim Nama Visual</code> — Mengunci Face Claim.\n"
+            "• <code>/claims</code> — Melihat daftar seluruh Face Claim yang sudah diambil.\n"
+            "• <code>/plot [premis]</code> &amp; <code>/looking</code> — Mencari lawan main RP.\n"
+            "• <code>/startscene [Judul]</code> &amp; <code>/endscene</code> — Mulai dan ekspor rekaman sesi RP.\n"
+            "• <code>/daily</code>, <code>/truth</code>, <code>/dare</code>, <code>/confess [pesan]</code> — Fitur interaksi harian."
+        )
+        if query.message and query.message.photo:
+            await query.message.reply_text(text, reply_markup=kb, parse_mode="HTML")
+        else:
+            await query.edit_message_text(text, reply_markup=kb, parse_mode="HTML")
+        return
 
 
 async def handle_member_interactive_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -558,7 +634,9 @@ async def handle_member_interactive_input(update: Update, context: ContextTypes.
         updated = await get_member_record(tg_user.id)
         if updated:
             avatar_bytes = await _fetch_avatar_bytes(context, tg_user.id)
-            card_img = generate_member_card(dict(updated), avatar_bytes=avatar_bytes)
+            async with db.POOL.acquire() as conn:
+                char_name = await _get_character_name(conn, updated["id"])
+            card_img = generate_member_card(dict(updated), avatar_bytes=avatar_bytes, character_name=char_name)
             await update.message.reply_photo(
                 photo=card_img,
                 caption=f"Nama diperbarui menjadi <b>{html.escape(val)}</b>.",
@@ -579,7 +657,9 @@ async def handle_member_interactive_input(update: Update, context: ContextTypes.
         updated = await get_member_record(tg_user.id)
         if updated:
             avatar_bytes = await _fetch_avatar_bytes(context, tg_user.id)
-            card_img = generate_member_card(dict(updated), avatar_bytes=avatar_bytes)
+            async with db.POOL.acquire() as conn:
+                char_name = await _get_character_name(conn, updated["id"])
+            card_img = generate_member_card(dict(updated), avatar_bytes=avatar_bytes, character_name=char_name)
             await update.message.reply_photo(
                 photo=card_img,
                 caption="Bio berhasil diperbarui dan dicetak ulang pada VIP Card.",
@@ -636,10 +716,10 @@ async def member_list_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         await update.message.reply_text("Belum ada anggota terdaftar.")
         return
 
-    lines = [f"<b>[{settings.circle_name} — ROSTER ({len(rows)})]</b>\n"]
+    lines = [f"<b>{settings.circle_name} • ROSTER ({len(rows)})</b>\n"]
     for row in rows:
         lines.append(
-            f"<code>{row['member_code']}</code> | <b>{html.escape(row['display_name'])}</b> "
+            f"• <code>{row['member_code']}</code> <b>{html.escape(row['display_name'])}</b> "
             f"— {row['role_name']} [{row['status']}]"
         )
 
