@@ -1,6 +1,4 @@
 import html
-import io
-import json
 import time
 from datetime import datetime
 from zoneinfo import ZoneInfo
@@ -119,49 +117,36 @@ async def time_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 @require_role("Head Administrator")
 async def backup_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Mengirim file snapshot JSON database langsung ke PM peminta agar aman."""
+    from main import build_database_backup_buffer
+
     if not update.message or not update.effective_user or db.POOL is None:
         return
 
-    tables = [
-        "roles",
-        "users",
-        "memberships",
-        "warnings",
-        "filter_categories",
-        "forbidden_words",
-        "filter_exemptions",
-        "events",
-        "characters",
-        "faceclaims",
-        "announcements",
-        "bot_settings",
-    ]
-    snapshot: dict[str, list[dict]] = {}
-
     async with db.POOL.acquire() as conn:
-        for tbl in tables:
-            rows = await conn.fetch(f"SELECT * FROM {tbl} ORDER BY 1 ASC")
-            snapshot[tbl] = [dict(r) for r in rows]
-
-    raw_json = json.dumps(snapshot, indent=2, default=str, ensure_ascii=False)
-    buf = io.BytesIO(raw_json.encode("utf-8"))
-    ts_label = datetime.now(ZoneInfo(settings.timezone)).strftime("%Y%m%d_%H%M%S")
-    buf.name = f"{settings.circle_name.lower()}_backup_{ts_label}.json"
+        buf, ts_label, table_count = await build_database_backup_buffer(conn)
 
     await log_moderation_action(
         context,
         update.effective_user,
-        "DATABASE_BACKUP",
-        details=f"Snapshot JSON diekspor ({len(tables)} tabel).",
+        "DATABASE_BACKUP_PM",
+        details=f"Snapshot JSON ({table_count} tabel) dikirim ke PM.",
     )
-    await update.message.reply_document(
-        document=buf,
-        caption=(
-            f"<b>{settings.circle_name} • DATABASE SNAPSHOT</b>\n"
-            f"Timestamp: <code>{ts_label} ({settings.timezone})</code>"
-        ),
-        parse_mode="HTML",
-    )
+    try:
+        await context.bot.send_document(
+            chat_id=update.effective_user.id,
+            document=buf,
+            caption=(
+                f"<b>{settings.circle_name} • DATABASE SNAPSHOT</b>\n\n"
+                f"• Timestamp: <code>{ts_label} ({settings.timezone})</code>\n"
+                f"• Total Tabel: <b>{table_count}</b>"
+            ),
+            parse_mode="HTML",
+        )
+        if update.effective_chat and update.effective_chat.type != "private":
+            await update.message.reply_text("File backup database telah dikirim ke PM lu.")
+    except Exception:
+        await update.message.reply_text("Gagal mengirim ke PM. Pastikan lu sudah pernah klik /start di PM bot ini.")
 
 
 @require_role("Administrator")
@@ -242,7 +227,6 @@ async def setconfig_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
 @require_role("Head Administrator")
 async def addadmin_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """/addadmin <target> [Role Opsional, default: Administrator] — Mengangkat anggota menjadi admin."""
     if not update.message or not update.effective_user or db.POOL is None:
         return
 
@@ -303,7 +287,6 @@ async def addadmin_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
 @require_role("Head Administrator")
 async def setrole_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """/setrole <target> <Role> — Mengubah jabatan anggota (termasuk menurunkan ke Member)."""
     if not update.message or not update.effective_user or db.POOL is None:
         return
 
@@ -364,7 +347,6 @@ async def setrole_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
 @require_role("Moderator")
 async def fixprofile_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """/fixprofile <target> <name|bio> <isi baru> — Memperbaiki typo profil anggota oleh admin."""
     if not update.message or not update.effective_user or db.POOL is None:
         return
 
