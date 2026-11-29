@@ -22,6 +22,7 @@ from bot.handlers import (
     circle,
     dashboard,
     filter_system,
+    greetings,
     member,
     member_callbacks,
     moderation,
@@ -101,20 +102,17 @@ async def track_chat_member_updates(update: Update, context: ContextTypes.DEFAUL
                 text=(
                     f"<b>{settings.circle_name} • SECURITY VERIFICATION</b>\n\n"
                     f"Selamat datang, {target_user.mention_html()}.\n"
-                    "Tekan tombol di bawah ini untuk membuka akses dan ketik <code>/register</code>."
+                    "Tekan tombol di bawah ini untuk membuka akses terlebih dahulu."
                 ),
                 reply_markup=verify_kb,
                 parse_mode="HTML",
             )
         else:
-            await context.bot.send_message(
-                chat_id=settings.main_group_id,
-                text=(
-                    f"<b>{settings.circle_name} • NEW ARRIVAL</b>\n\n"
-                    f"Selamat datang, {target_user.mention_html()}.\n"
-                    "Ketik <code>/register</code> untuk mengaktifkan identitas dan VIP Card."
-                ),
-                parse_mode="HTML",
+            await greetings.dispatch_greeting(
+                context,
+                settings.main_group_id,
+                target_user,
+                "welcome",
             )
 
         await context.bot.send_message(
@@ -128,6 +126,12 @@ async def track_chat_member_updates(update: Update, context: ContextTypes.DEFAUL
         )
 
     elif old_status in ("member", "administrator", "restricted") and new_status in ("left", "kicked"):
+        await greetings.dispatch_greeting(
+            context,
+            settings.main_group_id,
+            target_user,
+            "bye",
+        )
         await context.bot.send_message(
             chat_id=settings.log_group_id,
             text=(
@@ -153,7 +157,7 @@ async def verification_gate_callback(update: Update, context: ContextTypes.DEFAU
         await query.answer("Tombol verifikasi ini hanya untuk anggota yang bersangkutan.", show_alert=True)
         return
 
-    await query.answer("Verifikasi berhasil! Silakan ketik /register.")
+    await query.answer("Verifikasi berhasil!")
     try:
         await context.bot.restrict_chat_member(
             chat_id=settings.main_group_id,
@@ -168,11 +172,17 @@ async def verification_gate_callback(update: Update, context: ContextTypes.DEFAU
     except Exception:
         pass
 
-    await query.edit_message_text(
-        f"<b>{settings.circle_name} • IDENTITY VERIFIED</b>\n\n"
-        f"{query.from_user.mention_html()} telah terverifikasi.\n"
-        "Ketik <code>/register [Nama Panggilan]</code> untuk mencetak VIP Card.",
-        parse_mode="HTML",
+    try:
+        if query.message:
+            await query.message.delete()
+    except Exception:
+        pass
+
+    await greetings.dispatch_greeting(
+        context,
+        settings.main_group_id,
+        query.from_user,
+        "welcome",
     )
 
 
@@ -183,11 +193,6 @@ async def route_interactive_text_inputs(update: Update, context: ContextTypes.DE
     if context.user_data.get("mem_awaiting"):
         await member_callbacks.handle_member_interactive_input(update, context)
         return
-
-
-# ==============================================================================
-# SCHEDULED JOBS (JOBQUEUE)
-# ==============================================================================
 
 
 async def job_event_reminder_30m(context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -273,7 +278,6 @@ async def job_daily_briefing(context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 async def build_database_backup_buffer(conn) -> tuple[io.BytesIO, str, int]:
-    """Menyusun file JSON backup seluruh tabel utama database."""
     tables = [
         "roles",
         "users",
@@ -333,7 +337,7 @@ async def job_weekly_maintenance_and_backup(context: ContextTypes.DEFAULT_TYPE) 
                     chat_id=settings.log_group_id,
                     text=(
                         f"<b>{settings.circle_name} • AUTO-INACTIVE AUDIT</b>\n\n"
-                        f"Anggota tanpa aktivitas selama &gt;= {days_limit} hari ditandai <b>Inactive</b>:\n\n"
+                        f"Anggota tanpa aktivitas selama >= {days_limit} hari ditandai <b>Inactive</b>:\n\n"
                         f"{inact_list}"
                     ),
                     parse_mode="HTML",
@@ -433,7 +437,7 @@ async def on_startup(application) -> None:
         )
         logger.info("Seluruh Scheduled Jobs aktif (Timezone: %s).", settings.timezone)
 
-    logger.info("Sistem %s aktif. Auto-backup mingguan ke PM siap.", settings.circle_name)
+    logger.info("Sistem %s aktif.", settings.circle_name)
 
 
 def main() -> None:
@@ -491,9 +495,15 @@ def main() -> None:
     app.add_handler(CommandHandler("filterlogs", filter_system.filterlogs_cmd))
     app.add_handler(CommandHandler("resetfilter", filter_system.resetfilter_cmd))
 
-    # 04. CIRCLE MANAGEMENT
+    # 04. CIRCLE MANAGEMENT & GREETINGS (WELCOME / BYE / RULES)
     app.add_handler(CommandHandler("rules", circle.rules_cmd))
     app.add_handler(CommandHandler("setrules", circle.setrules_cmd))
+    app.add_handler(CommandHandler("setwelcome", greetings.setwelcome_cmd))
+    app.add_handler(CommandHandler("setbye", greetings.setbye_cmd))
+    app.add_handler(CommandHandler("clearwelcome", greetings.clearwelcome_cmd))
+    app.add_handler(CommandHandler("clearbye", greetings.clearbye_cmd))
+    app.add_handler(CommandHandler("testwelcome", greetings.testwelcome_cmd))
+    app.add_handler(CommandHandler("testbye", greetings.testbye_cmd))
     app.add_handler(CommandHandler("announcement", circle.announcement_cmd))
     app.add_handler(CommandHandler("broadcast", circle.broadcast_cmd))
     app.add_handler(CommandHandler("event", circle.event_cmd))
@@ -556,13 +566,10 @@ def main() -> None:
     app.add_handler(CommandHandler("setrole", utility.setrole_cmd))
     app.add_handler(CommandHandler("fixprofile", utility.fixprofile_cmd))
 
-    # Group 0: Interactive Input Listener
     app.add_handler(
         MessageHandler((~filters.COMMAND) & filters.TEXT, route_interactive_text_inputs),
         group=0,
     )
-
-    # Group 1: Auto-Moderation & Forbidden Words Watcher
     app.add_handler(
         MessageHandler(
             filters.ChatType.GROUPS & (~filters.COMMAND) & (filters.TEXT | filters.CAPTION),
@@ -570,8 +577,6 @@ def main() -> None:
         ),
         group=1,
     )
-
-    # Group 2: RP Scene Transcript Recorder
     app.add_handler(
         MessageHandler(
             (~filters.COMMAND) & (filters.TEXT | filters.CAPTION),
