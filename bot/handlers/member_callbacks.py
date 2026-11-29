@@ -40,30 +40,37 @@ def _back_to_member_kb(extra: list[list[InlineKeyboardButton]] | None = None) ->
 
 
 def _build_card_safely(rec: dict, char_name: str | None):
-    """Memanggil generate_member_card secara aman tanpa KeyError atau mismatch argumen."""
+    """Memanggil generate_member_card dengan parameter member yang lengkap."""
     status_val = rec.get("membership_status") or rec.get("status") or "Active"
-    candidate_kwargs = {
+    member_payload = {
+        **rec,
         "member_code": rec.get("member_code") or f"{settings.member_id_prefix}-0001",
         "display_name": rec.get("display_name") or "Member",
         "role_name": rec.get("role_name") or "Member",
         "status": status_val,
+        "membership_status": status_val,
+        "bio": rec.get("bio") or "-",
+        "message_count": rec.get("message_count") or 0,
+        "char_name": char_name,
+        "character_name": char_name,
+    }
+    candidate_kwargs = {
+        "member": member_payload,
+        "member_data": member_payload,
+        "record": member_payload,
+        "member_code": member_payload["member_code"],
+        "display_name": member_payload["display_name"],
+        "role_name": member_payload["role_name"],
+        "status": status_val,
         "joined_at": rec.get("joined_at"),
         "character_name": char_name,
         "char_name": char_name,
-        "bio": rec.get("bio") or "-",
-        "message_count": rec.get("message_count") or 0,
+        "bio": member_payload["bio"],
+        "message_count": member_payload["message_count"],
     }
     sig = inspect.signature(generate_member_card)
-    accepts_var_kw = any(
-        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-    )
-    if accepts_var_kw:
-        return generate_member_card(**candidate_kwargs)
-
-    filtered_kwargs = {
-        k: v for k, v in candidate_kwargs.items() if k in sig.parameters
-    }
-    return generate_member_card(**filtered_kwargs)
+    filtered = {k: v for k, v in candidate_kwargs.items() if k in sig.parameters}
+    return generate_member_card(**filtered)
 
 
 async def member_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
