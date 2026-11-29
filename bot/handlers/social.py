@@ -1,3 +1,4 @@
+import hashlib
 import html
 import random
 from datetime import datetime
@@ -6,54 +7,48 @@ from telegram import Update
 from telegram.ext import ContextTypes
 from bot import database as db
 from bot.config import settings
-from bot.utils.permissions import require_member, resolve_target_member
+from bot.utils.permissions import require_member, require_role, resolve_target_member
 
-_DAILY_PROMPTS = [
-    "Satu prinsip hidup yang nggak pernah lu langgar sampai hari ini?",
-    "Hal paling berisiko yang pernah lu ambil dan ternyata berhasil?",
-    "Kalau lu harus mulai dari nol besok pagi, skill pertama apa yang lu pakai?",
-    "Kebiasaan kecil apa yang paling ngubah produktivitas lu tahun ini?",
-    "Keputusan tersulit yang pernah lu buat demi menjaga harga diri?",
+_DAILY_PROMPTS: list[str] = [
+    "Satu prinsip hidup yang tidak pernah lu tawar dalam kondisi apa pun?",
+    "Jika karakter lu harus mengkhianati satu orang demi bertahan hidup, siapa yang paling berisiko?",
+    "Hal paling berbahaya dari seseorang yang terlalu pendiam di circle ini?",
+    "Lebih memilih memegang kendali penuh dalam diam atau berada di garis depan dengan segala risiko?",
+    "Satu rahasia kecil yang jarang diketahui orang lain tentang gaya komunikasi lu?",
+    "Jika circle ini adalah sebuah organisasi rahasia, divisi apa yang paling cocok untuk lu?",
+    "Keputusan tersulit apa yang pernah lu ambil tanpa menyesalinya sedikit pun?",
 ]
 
-_QUESTIONS = [
-    "Lebih milih punya koneksi luas tapi dangkal, atau 3 orang yang loyal sampai mati?",
-    "Apa red flag terbesar dari seseorang yang baru lu kenal?",
-    "Momen apa yang bikin lu sadar kalau lu udah dewasa secara mental?",
-    "Lebih baik ditakuti karena tegas atau disukai karena selalu mengalah?",
-    "Apa target terbesar lu dalam 6 bulan ke depan yang belum lu ceritain ke siapa pun?",
+_QUESTIONS: list[str] = [
+    "Apa kesan pertama lu saat pertama kali bergabung ke circle ini?",
+    "Genre roleplay atau diskusi apa yang paling bikin lu betah berjam-jam?",
+    "Siapa anggota di sini yang menurut lu paling misterius?",
+    "Satu kebiasaan buruk yang diam-diam masih sering lu lakukan?",
+    "Kalau bisa mengulang satu momen minggu ini, momen apa yang mau lu ubah?",
 ]
 
-_TRUTHS = [
-    "Siapa orang terakhir yang lu kepoin profilnya diam-diam?",
-    "Apa kebohongan terbesar yang pernah lu bilang demi nutupin kesalahan sendiri?",
-    "Hal apa yang paling bikin lu insecure tapi selalu lu tutupin dengan sikap dingin?",
-    "Pernah nggak lu nyesel ninggalin seseorang yang sebenarnya tulus?",
-    "Apa rahasia di circle ini yang cuma lu doang yang tahu?",
+_TRUTHS: list[str] = [
+    "Jujur: pernah pura-pura sibuk biar tidak membalas chat seseorang?",
+    "Siapa member di circle ini yang paling sering bikin lu penasaran?",
+    "Apa kebohongan paling halus yang pernah lu ucapkan minggu ini?",
+    "Pernah baper dengan alur roleplay sendiri? Ceritakan singkat.",
+    "Hal apa yang paling bikin lu langsung kehilangan respek pada seseorang?",
 ]
 
-_DARES = [
-    "Kirim voice note 5 detik di grup utama bilang: 'Gue siap tunduk pada standar circle.'",
-    "Ganti bio Telegram lu selama 2 jam menjadi: 'Under surveillance.'",
-    "Tag satu anggota di grup dan kasih pujian paling jujur tanpa basa-basi.",
-    "Kirim screenshot halaman terakhir chat atau catatan di HP lu (sensor hal sensitif).",
-    "Ketik satu pengakuan jujur tentang kesan pertama lu waktu masuk ke grup ini.",
+_DARES: list[str] = [
+    "Ubah bio profil circle lu menggunakan /setbio dengan kalimat paling dramatis selama 2 jam.",
+    "Kirim satu monolog karakter (minimal 3 kalimat) di grup utama sekarang.",
+    "Tag satu member secara acak dan berikan pujian paling elegan versi lu.",
+    "Gunakan gaya bahasa formal baku sepenuhnya selama 15 menit ke depan di grup.",
+    "Kirim satu rekomendasi lagu yang paling menggambarkan suasana hati lu hari ini.",
 ]
 
-_QUOTES = [
-    "\"Discipline is choosing between what you want now and what you want most.\"",
-    "\"Move in silence. Let results make the noise.\"",
-    "\"A man's word is his bond; break it once and your value drops to zero.\"",
-    "\"Respect is earned in the dark when nobody is watching.\"",
-    "\"Keep your circle tight, your standards high, and your emotions under control.\"",
-]
-
-_ROASTS = [
-    "Gaya udah kayak bos mafia, padahal saldo e-wallet sering minta dikasihani.",
-    "Online 24 jam, tapi kontribusi di grup kayak sinyal di basement.",
-    "Terlalu sibuk jaga image dingin sampai lupa cara mulai obrolan yang berbobot.",
-    "Aura misteriusnya dapet, sayangnya cuma misterius pas ditagih kehadiran.",
-    "Ngomongnya soal strategi tingkat tinggi, tapi jadwal tidur aja masih berantakan.",
+_QUOTES: list[str] = [
+    "Silence is not absence; it is precision waiting for the right moment.",
+    "Loyalty is proven when nobody is watching and nothing is promised.",
+    "Standards exist to separate noise from substance.",
+    "Control your narrative before someone else writes it for you.",
+    "A small circle with high trust outweighs a crowd built on convenience.",
 ]
 
 
@@ -62,12 +57,11 @@ async def daily_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.message:
         return
 
-    day_index = datetime.now(ZoneInfo(settings.timezone)).timetuple().tm_yday
+    tz = ZoneInfo(settings.timezone)
+    day_index = datetime.now(tz).timetuple().tm_yday
     prompt_text = _DAILY_PROMPTS[day_index % len(_DAILY_PROMPTS)]
     await update.message.reply_text(
-        f"<b>[{settings.circle_name} — DAILY BRIEFING PROMPT]</b>\n"
-        f"━━━━━━━━━━━━━━━━━━━━\n"
-        f"{html.escape(prompt_text)}",
+        f"<b>{settings.circle_name} • DAILY PROMPT</b>\n\n{html.escape(prompt_text)}",
         parse_mode="HTML",
     )
 
@@ -79,7 +73,7 @@ async def question_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
     q = random.choice(_QUESTIONS)
     await update.message.reply_text(
-        f"<b>[{settings.circle_name} — RANDOM INQUIRY]</b>\n{html.escape(q)}",
+        f"<b>{settings.circle_name} • ICEBREAKER QUESTION</b>\n\n{html.escape(q)}",
         parse_mode="HTML",
     )
 
@@ -91,7 +85,7 @@ async def truth_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
     t = random.choice(_TRUTHS)
     await update.message.reply_text(
-        f"<b>[{settings.circle_name} — TRUTH]</b>\n{html.escape(t)}",
+        f"<b>{settings.circle_name} • TRUTH</b>\n\n{html.escape(t)}",
         parse_mode="HTML",
     )
 
@@ -103,14 +97,13 @@ async def dare_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
     d = random.choice(_DARES)
     await update.message.reply_text(
-        f"<b>[{settings.circle_name} — DARE]</b>\n{html.escape(d)}",
+        f"<b>{settings.circle_name} • DARE</b>\n\n{html.escape(d)}",
         parse_mode="HTML",
     )
 
 
-@require_member
+@require_role("Moderator")
 async def poll_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Format: /poll Pertanyaan | Opsi 1 | Opsi 2 | Opsi 3"""
     if not update.message or not update.effective_chat:
         return
 
@@ -118,50 +111,42 @@ async def poll_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     parts = [p.strip() for p in raw.split("|") if p.strip()]
     if len(parts) < 3 or len(parts) > 11:
         await update.message.reply_text(
-            "Format: <code>/poll Pertanyaan | Opsi 1 | Opsi 2 [| Opsi 3..10]</code>",
+            "Format: <code>/poll Pertanyaan | Opsi 1 | Opsi 2 | Opsi 3</code> (2–10 opsi)",
             parse_mode="HTML",
         )
         return
 
-    question = parts[0][:300]
+    question = parts[0][:255]
     options = [opt[:100] for opt in parts[1:]]
-
-    sent_poll = await context.bot.send_poll(
+    await context.bot.send_poll(
         chat_id=update.effective_chat.id,
-        question=f"[{settings.circle_name}] {question}",
+        question=question,
         options=options,
         is_anonymous=False,
-        allows_multiple_answers=False,
     )
-    context.chat_data["last_poll_id"] = sent_poll.message_id
 
 
 @require_member
 async def vote_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Mengarahkan anggota ke polling aktif terbaru di grup."""
     if not update.message:
         return
 
-    poll_msg_id = context.chat_data.get("last_poll_id")
-    if not poll_msg_id:
-        await update.message.reply_text("Belum ada polling aktif di sesi ini. Buat dengan <code>/poll</code>.", parse_mode="HTML")
-        return
-
     await update.message.reply_text(
-        "Silakan pilih opsi langsung pada polling di atas.",
-        reply_to_message_id=poll_msg_id,
+        "Klik langsung salah satu pilihan pada polling aktif di grup untuk memberikan suara."
     )
 
 
 @require_member
 async def confess_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Mengirim confession anonim ke MAIN_GROUP_ID dan menghapus jejak pengirim di grup."""
     if not update.message or not update.effective_user:
         return
 
     confession = " ".join(context.args).strip()
-    if not confession:
-        await update.message.reply_text("Format: <code>/confess [Isi pesan anonim]</code>", parse_mode="HTML")
+    if not confession or len(confession) > 600:
+        await update.message.reply_text(
+            "Format: <code>/confess [Pesan Anonim Maks 600 Karakter]</code>",
+            parse_mode="HTML",
+        )
         return
 
     if update.effective_chat and update.effective_chat.type != "private":
@@ -170,12 +155,26 @@ async def confess_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         except Exception:
             pass
 
-    formatted = (
-        f"<b>[{settings.circle_name} — ANONYMOUS CONFESSION]</b>\n"
-        f"━━━━━━━━━━━━━━━━━━━━\n"
-        f"<i>\"{html.escape(confession)}\"</i>"
+    member = context.user_data["member"]
+    await context.bot.send_message(
+        chat_id=settings.main_group_id,
+        text=(
+            f"<b>{settings.circle_name} • ANONYMOUS CONFESSION</b>\n\n"
+            f"<i>“{html.escape(confession)}”</i>"
+        ),
+        parse_mode="HTML",
     )
-    await context.bot.send_message(chat_id=settings.main_group_id, text=formatted, parse_mode="HTML")
+    try:
+        await context.bot.send_message(
+            chat_id=settings.log_group_id,
+            text=(
+                f"<b>{settings.circle_name} • CONFESS AUDIT</b>\n"
+                f"Pengirim Asli: <code>{member['member_code']}</code> ({html.escape(member['display_name'])})"
+            ),
+            parse_mode="HTML",
+        )
+    except Exception:
+        pass
 
 
 @require_member
@@ -184,41 +183,33 @@ async def quote_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
 
     q = random.choice(_QUOTES)
-    await update.message.reply_text(f"<b>[{settings.circle_name} — ARCHIVE QUOTE]</b>\n<i>{html.escape(q)}</i>", parse_mode="HTML")
+    await update.message.reply_text(
+        f"<b>{settings.circle_name} • QUOTE</b>\n\n<i>“{html.escape(q)}”</i>",
+        parse_mode="HTML",
+    )
 
 
 @require_member
 async def ship_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Memasangkan dua anggota secara acak atau berdasarkan argumen."""
-    if not update.message or db.POOL is None:
+    if not update.message:
         return
 
-    async with db.POOL.acquire() as conn:
-        rows = await conn.fetch(
-            """
-            SELECT u.member_code, u.display_name
-            FROM users u
-            JOIN memberships m ON m.user_id = u.id
-            WHERE m.status = 'Active'
-            ORDER BY RANDOM()
-            LIMIT 2
-            """
-        )
-
-    if len(rows) < 2:
-        await update.message.reply_text("Minimal dibutuhkan 2 anggota aktif untuk pairing.")
+    if len(context.args) < 2:
+        await update.message.reply_text("Format: <code>/ship [Nama 1] [Nama 2]</code>", parse_mode="HTML")
         return
 
-    p1, p2 = rows[0], rows[1]
-    score = random.randint(15, 100)
-    bar_filled = score // 10
-    bar = "█" * bar_filled + "░" * (10 - bar_filled)
+    name_a = context.args[0].strip()
+    name_b = " ".join(context.args[1:]).strip()
+    pair_key = "|".join(sorted([name_a.lower(), name_b.lower()]))
+    digest = hashlib.sha256(pair_key.encode("utf-8")).hexdigest()
+    score = int(digest[:4], 16) % 101
 
+    filled = round(score / 10)
+    bar = "█" * filled + "░" * (10 - filled)
     await update.message.reply_text(
-        f"<b>[{settings.circle_name} — COMPATIBILITY INDEX]</b>\n"
-        f"• <b>{html.escape(p1['display_name'])}</b> (<code>{p1['member_code']}</code>)\n"
-        f"• <b>{html.escape(p2['display_name'])}</b> (<code>{p2['member_code']}</code>)\n\n"
-        f"Synergy: <code>[{bar}] {score}%</code>",
+        f"<b>{settings.circle_name} • COMPATIBILITY INDEX</b>\n\n"
+        f"• Pair: <b>{html.escape(name_a)}</b> × <b>{html.escape(name_b)}</b>\n"
+        f"• Chemistry: <code>[{bar}]</code> <b>{score}%</b>",
         parse_mode="HTML",
     )
 
@@ -228,12 +219,15 @@ async def roast_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.message:
         return
 
-    target = await resolve_target_member(update, context.args) or context.user_data["member"]
-    roast_line = random.choice(_ROASTS)
+    target = await resolve_target_member(update, context.args)
+    target_name = target["display_name"] if target else (" ".join(context.args).strip() or "Lu")
+    roasts = [
+        f"{target_name} mengetik seolah sedang menyusun strategi rahasia, padahal ujung-ujungnya cuma kirim stiker.",
+        f"Aura {target_name} misterius sekali—saking misteriusnya, bahkan dirinya sendiri lupa tujuan masuk ke chat.",
+        f"{target_name} punya standar tinggi, sayang kuota internet dan jam tidurnya tidak ikut standar itu.",
+    ]
     await update.message.reply_text(
-        f"<b>[{settings.circle_name} — ROAST]</b>\n"
-        f"Target: <b>{html.escape(target['display_name'])}</b> (<code>{target['member_code']}</code>)\n"
-        f"{html.escape(roast_line)}",
+        f"<b>{settings.circle_name} • LIGHT ROAST</b>\n\n{html.escape(random.choice(roasts))}",
         parse_mode="HTML",
     )
 
@@ -245,21 +239,17 @@ async def rank_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
     target = await resolve_target_member(update, context.args) or context.user_data["member"]
     async with db.POOL.acquire() as conn:
-        rank_pos = await conn.fetchval(
-            """
-            SELECT COUNT(*) + 1
-            FROM users
-            WHERE message_count > (SELECT message_count FROM users WHERE id = $1)
-            """,
-            target["id"],
+        pos = await conn.fetchval(
+            "SELECT COUNT(*) + 1 FROM users WHERE message_count > $1",
+            target["message_count"],
         )
-        total_users = await conn.fetchval("SELECT COUNT(*) FROM users")
+        total = await conn.fetchval("SELECT COUNT(*) FROM users")
 
     await update.message.reply_text(
-        f"<b>[{settings.circle_name} — ACTIVITY RANKING]</b>\n"
-        f"• Member: <b>{html.escape(target['display_name'])}</b> (<code>{target['member_code']}</code>)\n"
-        f"• Rank: <b>#{rank_pos}</b> dari {total_users} anggota\n"
-        f"• Total Messages: <b>{target['message_count']:,}</b>",
+        f"<b>{settings.circle_name} • ACTIVITY RANK</b>\n\n"
+        f"• Member: <code>{target['member_code']}</code> (<b>{html.escape(target['display_name'])}</b>)\n"
+        f"• Peringkat: <b>#{pos} dari {total}</b>\n"
+        f"• Total Pesan: <b>{target['message_count']:,}</b>",
         parse_mode="HTML",
     )
 
@@ -272,23 +262,22 @@ async def top_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     async with db.POOL.acquire() as conn:
         rows = await conn.fetch(
             """
-            SELECT u.member_code, u.display_name, u.message_count, r.name AS role_name
-            FROM users u
-            LEFT JOIN roles r ON u.role_id = r.id
-            ORDER BY u.message_count DESC, u.id ASC
+            SELECT member_code, display_name, message_count
+            FROM users
+            ORDER BY message_count DESC, id ASC
             LIMIT 10
             """
         )
 
     if not rows:
-        await update.message.reply_text("Belum ada data peringkat aktivitas.")
+        await update.message.reply_text("Belum ada data peringkat.")
         return
 
-    lines = [f"<b>[{settings.circle_name} — TOP 10 ACTIVE MEMBERS]</b>\n"]
+    lines = [f"<b>{settings.circle_name} • TOP 10 ACTIVE MEMBERS</b>\n"]
     for idx, r in enumerate(rows, start=1):
         lines.append(
-            f"<b>#{idx:02d}</b> | <code>{r['member_code']}</code> "
-            f"<b>{html.escape(r['display_name'])}</b> — {r['message_count']:,} msgs"
+            f"<b>#{idx}</b> <code>{r['member_code']}</code> {html.escape(r['display_name'])} — "
+            f"<b>{r['message_count']:,}</b> msgs"
         )
 
     await update.message.reply_text("\n".join(lines), parse_mode="HTML")
