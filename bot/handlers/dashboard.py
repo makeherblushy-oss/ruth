@@ -5,12 +5,13 @@ from telegram.ext import ContextTypes
 from bot import database as db
 from bot.config import settings
 from bot.utils.permissions import (
+    ROLE_LEVELS,
     get_member_record,
     log_moderation_action,
     require_role,
+    resolve_target_member,
 )
 
-# Registry kunci pengaturan dinamis yang dapat diubah langsung di PC bot (/dashboard & /setconfig)
 DYNAMIC_CONFIG_DEFAULTS: dict[str, str] = {
     "filter_enabled": "on",
     "filter_min_level": "1",
@@ -45,27 +46,31 @@ async def set_dynamic_setting(conn, key: str, value: str) -> None:
 def _build_main_dashboard_keyboard() -> InlineKeyboardMarkup:
     keyboard = [
         [
-            InlineKeyboardButton("01. Member Management", callback_data="dash:members"),
-            InlineKeyboardButton("02. Moderation & Reports", callback_data="dash:mod_center"),
+            InlineKeyboardButton("👥 Member & Fix Typo", callback_data="dash:members"),
+            InlineKeyboardButton("👑 Staff & Tambah Admin", callback_data="dash:staff"),
         ],
         [
-            InlineKeyboardButton("03. Forbidden Words Filter", callback_data="dash:filter_center"),
-            InlineKeyboardButton("04. Warning Management", callback_data="dash:warnings"),
+            InlineKeyboardButton("🛡 Moderasi & Report", callback_data="dash:mod_center"),
+            InlineKeyboardButton("🚫 Filter Kata Terlarang", callback_data="dash:filter_center"),
         ],
         [
-            InlineKeyboardButton("05. Event Management", callback_data="dash:events"),
-            InlineKeyboardButton("06. Announcement Center", callback_data="dash:announcements"),
+            InlineKeyboardButton("⚠️ Daftar Warning", callback_data="dash:warnings"),
+            InlineKeyboardButton("📅 Manajemen Event", callback_data="dash:events"),
         ],
         [
-            InlineKeyboardButton("07. Activity Analytics", callback_data="dash:analytics"),
-            InlineKeyboardButton("08. Staff Management", callback_data="dash:staff"),
+            InlineKeyboardButton("📢 Pengumuman & DM", callback_data="dash:announcements"),
+            InlineKeyboardButton("📊 Statistik Circle", callback_data="dash:analytics"),
         ],
         [
-            InlineKeyboardButton("09. Bot Control & Automation", callback_data="dash:config"),
-            InlineKeyboardButton("10. System Logs", callback_data="dash:logs"),
+            InlineKeyboardButton("⚙️ Otomasi & Pengaturan", callback_data="dash:config"),
+            InlineKeyboardButton("📜 Log Aktivitas", callback_data="dash:logs"),
         ],
         [
-            InlineKeyboardButton("✖ Close Control Panel", callback_data="dash:close"),
+            InlineKeyboardButton("📚 Kamus & Panduan Admin", callback_data="dash:dictionary"),
+            InlineKeyboardButton("🏠 Menu Member", callback_data="mem:home"),
+        ],
+        [
+            InlineKeyboardButton("✖ Tutup Panel", callback_data="dash:close"),
         ],
     ]
     return InlineKeyboardMarkup(keyboard)
@@ -73,7 +78,7 @@ def _build_main_dashboard_keyboard() -> InlineKeyboardMarkup:
 
 def _back_keyboard(extra_buttons: list[list[InlineKeyboardButton]] | None = None) -> InlineKeyboardMarkup:
     rows = extra_buttons[:] if extra_buttons else []
-    rows.append([InlineKeyboardButton("« Back to Main Dashboard", callback_data="dash:home")])
+    rows.append([InlineKeyboardButton("« Kembali ke Panel Admin", callback_data="dash:home")])
     return InlineKeyboardMarkup(rows)
 
 
@@ -88,19 +93,16 @@ async def _is_authorized_staff(tg_user_id: int) -> bool:
 
 @require_role("Moderator")
 async def dashboard_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Membuka Admin Dashboard interaktif (optimal di Private Chat / PC bot)."""
     if not update.message:
         return
 
     member = context.user_data["member"]
-    chat_scope = "Private Control Channel" if update.effective_chat and update.effective_chat.type == "private" else "Group View"
+    scope = "Private Chat (PC)" if update.effective_chat and update.effective_chat.type == "private" else "Group"
     text = (
-        f"<b>[{settings.circle_name} — COMMAND &amp; CONTROL DASHBOARD]</b>\n"
-        f"━━━━━━━━━━━━━━━━━━━━\n"
+        f"<b>{settings.circle_name} • CONTROL PANEL</b>\n\n"
         f"• Operator: <code>{member['member_code']}</code> ({html.escape(member['role_name'])})\n"
-        f"• Session: <b>{chat_scope}</b>\n"
-        f"• Storage: <b>Centralized PostgreSQL</b>\n\n"
-        "Pilih modul kendali di bawah ini:"
+        f"• Mode: <b>{scope}</b>\n\n"
+        "Pilih menu pengelolaan di bawah ini:"
     )
     await update.message.reply_text(
         text,
@@ -110,7 +112,6 @@ async def dashboard_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
 
 async def dashboard_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Menangani seluruh interaksi tombol Inline Keyboard Admin Dashboard di PC maupun grup."""
     query = update.callback_query
     if not query or not query.from_user or not query.data:
         return
@@ -121,24 +122,30 @@ async def dashboard_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
     action = query.data
     if action == "dash:close":
-        await query.answer("Dashboard ditutup.")
+        context.user_data.pop("admin_awaiting", None)
+        await query.answer("Panel ditutup.")
         await query.delete_message()
         return
+
+    if action == "dash:cancel_input":
+        context.user_data.pop("admin_awaiting", None)
+        await query.answer("Input dibatalkan.")
+        action = "dash:home"
 
     if action == "dash:home":
         await query.answer()
         record = await get_member_record(query.from_user.id)
         code = record["member_code"] if record else f"{settings.member_id_prefix}-0001"
         role = record["role_name"] if record else "Founder"
-        await query.edit_message_text(
-            f"<b>[{settings.circle_name} — COMMAND &amp; CONTROL DASHBOARD]</b>\n"
-            f"━━━━━━━━━━━━━━━━━━━━\n"
-            f"• Operator: <code>{code}</code> ({html.escape(role)})\n"
-            f"• Storage: <b>Centralized PostgreSQL</b>\n\n"
-            "Pilih modul kendali di bawah ini:",
-            reply_markup=_build_main_dashboard_keyboard(),
-            parse_mode="HTML",
+        text = (
+            f"<b>{settings.circle_name} • CONTROL PANEL</b>\n\n"
+            f"• Operator: <code>{code}</code> ({html.escape(role)})\n\n"
+            "Pilih menu pengelolaan di bawah ini:"
         )
+        if query.message and query.message.photo:
+            await query.message.reply_text(text, reply_markup=_build_main_dashboard_keyboard(), parse_mode="HTML")
+        else:
+            await query.edit_message_text(text, reply_markup=_build_main_dashboard_keyboard(), parse_mode="HTML")
         return
 
     if db.POOL is None:
@@ -146,7 +153,9 @@ async def dashboard_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
         return
 
     async with db.POOL.acquire() as conn:
-        # 01. MEMBER MANAGEMENT
+        # ======================================================================
+        # 01. MEMBER MANAGEMENT + FIX TYPO PROFILE
+        # ======================================================================
         if action == "dash:members":
             await query.answer()
             counts = await conn.fetch(
@@ -158,25 +167,200 @@ async def dashboard_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
                 """
             )
             recent = await conn.fetch(
-                "SELECT member_code, display_name FROM users ORDER BY id DESC LIMIT 5"
+                "SELECT member_code, display_name FROM users ORDER BY id DESC LIMIT 6"
             )
             stat_lines = [f"• {r['status']}: <b>{r['total']}</b>" for r in counts] or ["• Belum ada data"]
             recent_lines = [
                 f"• <code>{r['member_code']}</code> — {html.escape(r['display_name'])}" for r in recent
             ]
+            buttons = [
+                [
+                    InlineKeyboardButton("✏️ Fix Typo Nama Member", callback_data="dash:fix_name_prompt"),
+                    InlineKeyboardButton("📝 Fix Typo Bio Member", callback_data="dash:fix_bio_prompt"),
+                ]
+            ]
             text = (
-                f"<b>[01. MEMBER MANAGEMENT]</b>\n"
-                f"━━━━━━━━━━━━━━━━━━━━\n"
+                f"<b>👥 MANAJEMEN ANGGOTA</b>\n\n"
                 f"<b>Ringkasan Status:</b>\n" + "\n".join(stat_lines) + "\n\n"
-                f"<b>5 Anggota Terbaru:</b>\n" + "\n".join(recent_lines) + "\n\n"
-                f"<i>Command PC: /whois, /member, /card, /setrole</i>"
+                f"<b>Anggota Terbaru:</b>\n" + "\n".join(recent_lines) + "\n\n"
+                f"Klik tombol di bawah untuk memperbaiki nama/bio anggota yang salah ketik (typo):"
             )
-            await query.edit_message_text(text, reply_markup=_back_keyboard(), parse_mode="HTML")
+            await query.edit_message_text(text, reply_markup=_back_keyboard(buttons), parse_mode="HTML")
 
-        # 02. MODERATION CENTER + RESOLUSI REPORT INTERAKTIF
+        elif action in ("dash:fix_name_prompt", "dash:fix_bio_prompt"):
+            field_type = "name" if action == "dash:fix_name_prompt" else "bio"
+            label_indo = "NAMA TAMPILAN" if field_type == "name" else "BIO PROFIL"
+            context.user_data["admin_awaiting"] = f"fix_{field_type}"
+            await query.answer()
+            kb = InlineKeyboardMarkup([[InlineKeyboardButton("✖ Batal", callback_data="dash:cancel_input")]])
+            await query.edit_message_text(
+                f"<b>✏️ PERBAIKI TYPO {label_indo}</b>\n\n"
+                f"Kirim pesan dengan format:\n"
+                f"<code>{settings.member_id_prefix}-0001 | Isi {label_indo.title()} Baru</code>\n\n"
+                f"Contoh:\n"
+                f"<code>{settings.member_id_prefix}-0002 | {'Damian Vance' if field_type == 'name' else 'Anggota aktif divisi utama.'}</code>",
+                reply_markup=kb,
+                parse_mode="HTML",
+            )
+
+        # ======================================================================
+        # 02. STAFF MANAGEMENT, TAMBAH ADMIN & SET ROLE VIA TOMBOL
+        # ======================================================================
+        elif action == "dash:staff":
+            await query.answer()
+            rows = await conn.fetch(
+                """
+                SELECT u.member_code, u.display_name, r.name AS role_name
+                FROM users u
+                JOIN roles r ON u.role_id = r.id
+                WHERE r.hierarchy_level <= 5
+                ORDER BY r.hierarchy_level ASC, u.id ASC
+                """
+            )
+            staff_lines = [
+                f"• <b>{html.escape(r['role_name'])}</b>: <code>{r['member_code']}</code> {html.escape(r['display_name'])}"
+                for r in rows
+            ] or ["• Belum ada staff terdaftar."]
+
+            buttons = [
+                [
+                    InlineKeyboardButton("➕ Tambah Admin / Ubah Role", callback_data="dash:pick_role_user"),
+                ]
+            ]
+            text = (
+                f"<b>👑 JAJARAN STAFF &amp; ADMIN</b>\n\n"
+                + "\n".join(staff_lines)
+                + "\n\nKlik tombol di bawah untuk mengangkat admin baru atau mengganti jabatan anggota:"
+            )
+            await query.edit_message_text(text, reply_markup=_back_keyboard(buttons), parse_mode="HTML")
+
+        elif action == "dash:pick_role_user":
+            await query.answer()
+            members_rows = await conn.fetch(
+                """
+                SELECT u.id, u.member_code, u.display_name, r.name AS role_name
+                FROM users u
+                JOIN roles r ON u.role_id = r.id
+                WHERE u.telegram_id != $1
+                ORDER BY u.id ASC
+                LIMIT 16
+                """,
+                settings.owner_id,
+            )
+            if not members_rows:
+                await query.edit_message_text(
+                    "Belum ada anggota lain yang terdaftar untuk diatur jabatannya.",
+                    reply_markup=_back_keyboard(),
+                    parse_mode="HTML",
+                )
+                return
+
+            user_buttons: list[list[InlineKeyboardButton]] = []
+            for m in members_rows:
+                user_buttons.append(
+                    [
+                        InlineKeyboardButton(
+                            f"{m['member_code']} • {m['display_name']} ({m['role_name']})",
+                            callback_data=f"dash:select_role:{m['id']}",
+                        )
+                    ]
+                )
+            await query.edit_message_text(
+                "<b>👑 PILIH ANGGOTA UNTUK ATUR JABATAN</b>\n\n"
+                "Klik salah satu anggota di bawah ini:",
+                reply_markup=_back_keyboard(user_buttons),
+                parse_mode="HTML",
+            )
+
+        elif action.startswith("dash:select_role:"):
+            await query.answer()
+            target_db_id = int(action.split(":")[-1])
+            target_row = await conn.fetchrow(
+                """
+                SELECT u.id, u.member_code, u.display_name, r.name AS role_name
+                FROM users u
+                JOIN roles r ON u.role_id = r.id
+                WHERE u.id = $1
+                """,
+                target_db_id,
+            )
+            if not target_row:
+                await query.edit_message_text("Anggota tidak ditemukan.", reply_markup=_back_keyboard())
+                return
+
+            assignable_roles = [
+                "Co-Founder",
+                "Head Administrator",
+                "Administrator",
+                "Moderator",
+                "Member",
+            ]
+            role_buttons = [
+                [
+                    InlineKeyboardButton(
+                        f"{'● ' if target_row['role_name'] == rname else ''}{rname}",
+                        callback_data=f"dash:apply_role:{target_db_id}:{rname}",
+                    )
+                ]
+                for rname in assignable_roles
+            ]
+            await query.edit_message_text(
+                f"<b>👑 TETAPKAN JABATAN BARU</b>\n\n"
+                f"• Target: <code>{target_row['member_code']}</code> (<b>{html.escape(target_row['display_name'])}</b>)\n"
+                f"• Jabatan Saat Ini: <b>{html.escape(target_row['role_name'])}</b>\n\n"
+                "Pilih jabatan baru di bawah ini:",
+                reply_markup=_back_keyboard(role_buttons),
+                parse_mode="HTML",
+            )
+
+        elif action.startswith("dash:apply_role:"):
+            parts = action.split(":", 3)
+            target_db_id = int(parts[2])
+            new_role = parts[3]
+
+            actor = query.from_user
+            actor_rec = await get_member_record(actor.id)
+            actor_lvl = 1 if actor.id == settings.owner_id else (actor_rec["hierarchy_level"] if actor_rec else 6)
+            target_lvl = ROLE_LEVELS.get(new_role, 6)
+
+            if actor_lvl >= target_lvl and actor.id != settings.owner_id:
+                await query.answer("Jabatan lu tidak cukup tinggi untuk menetapkan role ini.", show_alert=True)
+                return
+
+            target_row = await conn.fetchrow(
+                "SELECT telegram_id, member_code, display_name FROM users WHERE id = $1",
+                target_db_id,
+            )
+            if not target_row or target_row["telegram_id"] == settings.owner_id:
+                await query.answer("Target tidak valid.", show_alert=True)
+                return
+
+            await conn.execute(
+                "UPDATE users SET role_id = (SELECT id FROM roles WHERE name = $1) WHERE id = $2",
+                new_role,
+                target_db_id,
+            )
+            await log_moderation_action(
+                context,
+                actor,
+                "ROLE_UPDATED_VIA_BUTTON",
+                target_tg_id=target_row["telegram_id"],
+                details=f"{target_row['member_code']} -> {new_role}",
+            )
+            await query.answer(f"Jabatan diubah menjadi {new_role}!")
+            await query.edit_message_text(
+                f"<b>✅ JABATAN BERHASIL DIPERBARUI</b>\n\n"
+                f"• Anggota: <code>{target_row['member_code']}</code> (<b>{html.escape(target_row['display_name'])}</b>)\n"
+                f"• Jabatan Baru: <b>{html.escape(new_role)}</b>",
+                reply_markup=_back_keyboard(),
+                parse_mode="HTML",
+            )
+
+        # ======================================================================
+        # 03. MODERATION & REPORT RESOLUTION
+        # ======================================================================
         elif action == "dash:mod_center" or action.startswith("dash:rep_"):
             if action.startswith("dash:rep_"):
-                # Format: dash:rep_warn:12 | dash:rep_mute:12 | dash:rep_dismiss:12
                 cmd_part, rep_id_str = action.split(":", 2)[1:]
                 rep_id = int(rep_id_str)
                 rep_row = await conn.fetchrow(
@@ -184,7 +368,7 @@ async def dashboard_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
                     rep_id,
                 )
                 if not rep_row or rep_row["status"] != "Open":
-                    await query.answer("Laporan sudah diselesaikan sebelumnya.", show_alert=True)
+                    await query.answer("Laporan sudah ditangani sebelumnya.", show_alert=True)
                 else:
                     target_rec = await get_member_record(rep_row["reported_id"])
                     if cmd_part == "rep_warn" and target_rec:
@@ -209,7 +393,7 @@ async def dashboard_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
                             target_tg_id=rep_row["reported_id"],
                             details=rep_row["reason"],
                         )
-                        await query.answer(f"Report #{rep_id}: Warning diberikan ke target.", show_alert=True)
+                        await query.answer(f"Report #{rep_id}: Warning diberikan.", show_alert=True)
 
                     elif cmd_part == "rep_mute":
                         until = datetime.now(timezone.utc) + timedelta(minutes=settings.default_mute_minutes)
@@ -254,7 +438,7 @@ async def dashboard_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
                             f"REPORT_DISMISSED #{rep_id}",
                             target_tg_id=rep_row["reported_id"],
                         )
-                        await query.answer(f"Report #{rep_id} ditutup (Dismissed).", show_alert=True)
+                        await query.answer(f"Report #{rep_id} ditutup.", show_alert=True)
             else:
                 await query.answer()
 
@@ -263,13 +447,7 @@ async def dashboard_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
                 "SELECT COUNT(*) FROM memberships WHERE status IN ('Restricted', 'Banned')"
             )
             recent_reports = await conn.fetch(
-                """
-                SELECT id, reported_id, reason
-                FROM reports
-                WHERE status = 'Open'
-                ORDER BY created_at ASC
-                LIMIT 3
-                """
+                "SELECT id, reported_id, reason FROM reports WHERE status = 'Open' ORDER BY created_at ASC LIMIT 3"
             )
             rep_lines = []
             action_buttons: list[list[InlineKeyboardButton]] = []
@@ -280,24 +458,25 @@ async def dashboard_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
                 )
                 action_buttons.append(
                     [
-                        InlineKeyboardButton(f"Warn #{r['id']}", callback_data=f"dash:rep_warn:{r['id']}"),
-                        InlineKeyboardButton(f"Mute #{r['id']}", callback_data=f"dash:rep_mute:{r['id']}"),
-                        InlineKeyboardButton(f"Dismiss #{r['id']}", callback_data=f"dash:rep_dismiss:{r['id']}"),
+                        InlineKeyboardButton(f"⚠️ Warn #{r['id']}", callback_data=f"dash:rep_warn:{r['id']}"),
+                        InlineKeyboardButton(f"🔇 Mute #{r['id']}", callback_data=f"dash:rep_mute:{r['id']}"),
+                        InlineKeyboardButton(f"✖ Tutup #{r['id']}", callback_data=f"dash:rep_dismiss:{r['id']}"),
                     ]
                 )
             if not rep_lines:
-                rep_lines = ["• Tidak ada laporan terbuka."]
+                rep_lines = ["• Tidak ada laporan terbuka saat ini."]
 
             text = (
-                f"<b>[02. MODERATION &amp; REPORT CENTER]</b>\n"
-                f"━━━━━━━━━━━━━━━━━━━━\n"
+                f"<b>🛡 PUSAT MODERASI &amp; LAPORAN</b>\n\n"
                 f"• Laporan Terbuka: <b>{open_reports}</b>\n"
-                f"• Restricted / Banned: <b>{restricted_cnt}</b>\n\n"
-                f"<b>Resolusi Cepat Laporan Masuk:</b>\n" + "\n".join(rep_lines)
+                f"• Member Restricted / Banned: <b>{restricted_cnt}</b>\n\n"
+                f"<b>Daftar Laporan Masuk:</b>\n" + "\n".join(rep_lines)
             )
             await query.edit_message_text(text, reply_markup=_back_keyboard(action_buttons), parse_mode="HTML")
 
-        # 03. FORBIDDEN WORDS FILTER + UBAH SENSITIVITAS LEVEL 1-4
+        # ======================================================================
+        # 04. FORBIDDEN WORDS FILTER
+        # ======================================================================
         elif action in (
             "dash:filter_center",
             "dash:toggle_filter",
@@ -308,28 +487,21 @@ async def dashboard_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
                 cur = await get_dynamic_setting(conn, "filter_enabled")
                 nxt = "off" if cur == "on" else "on"
                 await set_dynamic_setting(conn, "filter_enabled", nxt)
-                await log_moderation_action(context, query.from_user, "PC_FILTER_TOGGLE", details=f"Filter -> {nxt.upper()}")
-                await query.answer(f"Filter diubah ke {nxt.upper()}")
-
+                await query.answer(f"Filter: {nxt.upper()}")
             elif action == "dash:toggle_antilink":
                 cur = await get_dynamic_setting(conn, "anti_link")
                 nxt = "off" if cur == "on" else "on"
                 await set_dynamic_setting(conn, "anti_link", nxt)
-                await log_moderation_action(context, query.from_user, "PC_ANTILINK_TOGGLE", details=f"Anti-Link -> {nxt.upper()}")
-                await query.answer(f"Anti-Link diubah ke {nxt.upper()}")
-
+                await query.answer(f"Anti-Link: {nxt.upper()}")
             elif action == "dash:toggle_autodel":
                 cur = await get_dynamic_setting(conn, "filter_auto_delete")
                 nxt = "off" if cur == "on" else "on"
                 await set_dynamic_setting(conn, "filter_auto_delete", nxt)
-                await log_moderation_action(context, query.from_user, "PC_AUTODEL_TOGGLE", details=f"Auto-Delete -> {nxt.upper()}")
-                await query.answer(f"Auto-Delete diubah ke {nxt.upper()}")
-
+                await query.answer(f"Auto-Delete: {nxt.upper()}")
             elif action.startswith("dash:set_lvl:"):
                 lvl = action.split(":")[-1]
                 if lvl in ("1", "2", "3", "4"):
                     await set_dynamic_setting(conn, "filter_min_level", lvl)
-                    await log_moderation_action(context, query.from_user, "PC_FILTER_LEVEL", details=f"Min Level -> {lvl}")
                     await query.answer(f"Sensitivitas diubah ke Level {lvl}")
             else:
                 await query.answer()
@@ -356,18 +528,19 @@ async def dashboard_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
                 lvl_buttons,
             ]
             text = (
-                f"<b>[03. FORBIDDEN WORDS CONTROL]</b>\n"
-                f"━━━━━━━━━━━━━━━━━━━━\n"
+                f"<b>🚫 FILTER KATA TERLARANG</b>\n\n"
                 f"• Status Filter: <b>{f_state.upper()}</b>\n"
                 f"• Anti-Link Guard: <b>{al_state.upper()}</b>\n"
                 f"• Auto-Delete Pelanggaran: <b>{ad_state.upper()}</b>\n"
                 f"• Sensitivitas Minimum: <b>Level {min_lvl}</b>\n"
-                f"• Total Kata Terlarang: <b>{total_words}</b>\n\n"
-                f"<i>Pilih tombol level di bawah untuk mengubah sensitivitas secara instan:</i>"
+                f"• Total Kata Terdaftar: <b>{total_words}</b>\n\n"
+                f"<i>Tambah kata massal: /importwords | Tambah satuan: /addword</i>"
             )
             await query.edit_message_text(text, reply_markup=_back_keyboard(buttons), parse_mode="HTML")
 
-        # 04. WARNING MANAGEMENT
+        # ======================================================================
+        # 05. WARNING MANAGEMENT
+        # ======================================================================
         elif action == "dash:warnings":
             await query.answer()
             rows = await conn.fetch(
@@ -388,15 +561,16 @@ async def dashboard_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
             ] or ["• Tidak ada anggota dengan warning aktif."]
 
             text = (
-                f"<b>[04. WARNING MANAGEMENT]</b>\n"
-                f"━━━━━━━━━━━━━━━━━━━━\n"
-                f"Batas Maksimal Warning: <b>{settings.max_warnings}</b>\n\n"
-                f"<b>Daftar Anggota Terkena Warning:</b>\n" + "\n".join(warn_lines) + "\n\n"
-                f"<i>Gunakan /warnings [user] atau /unwarn [user].</i>"
+                f"<b>⚠️ DAFTAR WARNING AKTIF</b>\n\n"
+                f"Batas Maksimal: <b>{settings.max_warnings} warning</b>\n\n"
+                + "\n".join(warn_lines)
+                + "\n\n<i>Gunakan /warn [target] atau /unwarn [target].</i>"
             )
             await query.edit_message_text(text, reply_markup=_back_keyboard(), parse_mode="HTML")
 
-        # 05. EVENT MANAGEMENT
+        # ======================================================================
+        # 06. EVENT MANAGEMENT
+        # ======================================================================
         elif action == "dash:events":
             await query.answer()
             rows = await conn.fetch(
@@ -412,37 +586,37 @@ async def dashboard_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
             ev_lines = [
                 f"• <b>#{r['id']}</b> {html.escape(r['title'])} — Hadir: <b>{r['hadir']}</b>"
                 for r in rows
-            ] or ["• Belum ada event terjadwal."]
+            ] or ["• Belum ada agenda event."]
 
             text = (
-                f"<b>[05. EVENT MANAGEMENT]</b>\n"
-                f"━━━━━━━━━━━━━━━━━━━━\n"
+                f"<b>📅 MANAJEMEN EVENT</b>\n\n"
                 + "\n".join(ev_lines)
-                + "\n\n<i>Jadwalkan event dari PC: /event YYYY-MM-DD HH:MM | Judul | Deskripsi</i>"
+                + "\n\n<i>Buat event: /event YYYY-MM-DD HH:MM | Judul | Deskripsi</i>"
             )
             await query.edit_message_text(text, reply_markup=_back_keyboard(), parse_mode="HTML")
 
-        # 06. ANNOUNCEMENT CENTER
+        # ======================================================================
+        # 07. ANNOUNCEMENT CENTER
+        # ======================================================================
         elif action == "dash:announcements":
             await query.answer()
-            rows = await conn.fetch(
-                "SELECT id, title, created_at FROM announcements ORDER BY id DESC LIMIT 5"
-            )
+            rows = await conn.fetch("SELECT id, title, created_at FROM announcements ORDER BY id DESC LIMIT 5")
             ann_lines = [
                 f"• <b>#{r['id']}</b> [{r['created_at'].strftime('%d/%m')}] {html.escape(r['title'])}"
                 for r in rows
-            ] or ["• Belum ada riwayat pengumuman."]
+            ] or ["• Belum ada pengumuman."]
 
             text = (
-                f"<b>[06. ANNOUNCEMENT CENTER]</b>\n"
-                f"━━━━━━━━━━━━━━━━━━━━\n"
-                f"<b>5 Pengumuman Terakhir:</b>\n" + "\n".join(ann_lines) + "\n\n"
-                f"<i>Kirim dari PC ke Grup: /announcement Judul | Isi</i>\n"
-                f"<i>Kirim DM massal ke semua member: /broadcast Pesan</i>"
+                f"<b>📢 PUSAT PENGUMUMAN</b>\n\n"
+                + "\n".join(ann_lines)
+                + "\n\n<i>Kirim ke grup: /announcement Judul | Isi</i>\n"
+                f"<i>Kirim DM massal: /broadcast Isi Pesan</i>"
             )
             await query.edit_message_text(text, reply_markup=_back_keyboard(), parse_mode="HTML")
 
-        # 07. ACTIVITY ANALYTICS
+        # ======================================================================
+        # 08. ANALYTICS
+        # ======================================================================
         elif action == "dash:analytics":
             await query.answer()
             total_users = await conn.fetchval("SELECT COUNT(*) FROM users")
@@ -451,8 +625,7 @@ async def dashboard_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
             total_fc = await conn.fetchval("SELECT COUNT(*) FROM faceclaims")
 
             text = (
-                f"<b>[07. ACTIVITY ANALYTICS]</b>\n"
-                f"━━━━━━━━━━━━━━━━━━━━\n"
+                f"<b>📊 STATISTIK CIRCLE</b>\n\n"
                 f"• Total Member: <b>{total_users}</b>\n"
                 f"• Total Pesan Tercatat: <b>{total_msgs:,}</b>\n"
                 f"• Karakter RP Terdaftar: <b>{total_chars}</b>\n"
@@ -460,32 +633,9 @@ async def dashboard_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
             )
             await query.edit_message_text(text, reply_markup=_back_keyboard(), parse_mode="HTML")
 
-        # 08. STAFF MANAGEMENT
-        elif action == "dash:staff":
-            await query.answer()
-            rows = await conn.fetch(
-                """
-                SELECT u.member_code, u.display_name, r.name AS role_name
-                FROM users u
-                JOIN roles r ON u.role_id = r.id
-                WHERE r.hierarchy_level <= 5
-                ORDER BY r.hierarchy_level ASC, u.id ASC
-                """
-            )
-            staff_lines = [
-                f"• <b>{html.escape(r['role_name'])}</b>: <code>{r['member_code']}</code> {html.escape(r['display_name'])}"
-                for r in rows
-            ] or ["• Belum ada staff."]
-
-            text = (
-                f"<b>[08. STAFF MANAGEMENT]</b>\n"
-                f"━━━━━━━━━━━━━━━━━━━━\n"
-                + "\n".join(staff_lines)
-                + "\n\n<i>Ubah jabatan dari PC: /setrole [user/ID/kode] [Nama Role]</i>"
-            )
-            await query.edit_message_text(text, reply_markup=_back_keyboard(), parse_mode="HTML")
-
-        # 09. BOT CONTROL & AUTOMATION (SEMUA BISA DIUBAH DI PC BOT)
+        # ======================================================================
+        # 09. BOT CONTROL & AUTOMATION
+        # ======================================================================
         elif action in (
             "dash:config",
             "dash:toggle_vgate",
@@ -502,8 +652,7 @@ async def dashboard_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
                 cur = await get_dynamic_setting(conn, cfg_key)
                 nxt = "off" if cur == "on" else "on"
                 await set_dynamic_setting(conn, cfg_key, nxt)
-                await log_moderation_action(context, query.from_user, f"PC_TOGGLE_{cfg_key.upper()}", details=f"{label} -> {nxt.upper()}")
-                await query.answer(f"{label} diatur ke {nxt.upper()}")
+                await query.answer(f"{label}: {nxt.upper()}")
             else:
                 await query.answer()
 
@@ -513,32 +662,26 @@ async def dashboard_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
             inact_days = await get_dynamic_setting(conn, "inactive_days_limit")
 
             buttons = [
-                [
-                    InlineKeyboardButton(f"Verification Gate: {vg_state.upper()}", callback_data="dash:toggle_vgate"),
-                ],
+                [InlineKeyboardButton(f"Verification Gate: {vg_state.upper()}", callback_data="dash:toggle_vgate")],
                 [
                     InlineKeyboardButton(f"Auto-Daily: {ad_state.upper()}", callback_data="dash:toggle_autodaily"),
                     InlineKeyboardButton(f"Auto-Backup: {ab_state.upper()}", callback_data="dash:toggle_autobackup"),
                 ],
             ]
             text = (
-                f"<b>[09. BOT CONTROL &amp; AUTOMATION (PC PANEL)]</b>\n"
-                f"━━━━━━━━━━━━━━━━━━━━\n"
-                f"<b>Dynamic Automation Settings:</b>\n"
-                f"• Verification Gate (New Member): <b>{vg_state.upper()}</b>\n"
+                f"<b>⚙️ OTOMASI &amp; PENGATURAN SISTEM</b>\n\n"
+                f"• Verification Gate: <b>{vg_state.upper()}</b>\n"
                 f"• Auto Daily Briefing (08:00): <b>{ad_state.upper()}</b>\n"
-                f"• Auto Weekly Backup (Sunday): <b>{ab_state.upper()}</b>\n"
-                f"• Batas Hari Inaktif: <b>{inact_days} hari</b>\n\n"
-                f"<b>Railway Environment Variables:</b>\n"
-                f"• Circle: <b>{html.escape(settings.circle_name)}</b> (<code>{settings.member_id_prefix}</code>)\n"
-                f"• Timezone: <code>{settings.timezone}</code>\n"
-                f"• Max Warnings: <b>{settings.max_warnings}</b> | Mute: <b>{settings.default_mute_minutes}m</b>\n"
-                f"• Anti-Flood: <b>{settings.anti_flood_limit} msg / {settings.anti_flood_window_sec}s</b>\n\n"
-                f"<i>Ubah nilai angka/teks dari PC:</i> <code>/setconfig inactive_days_limit 7</code>"
+                f"• Auto Weekly Backup (Minggu): <b>{ab_state.upper()}</b>\n"
+                f"• Batas Hari Inaktif: <b>{inact_days} hari</b>\n"
+                f"• Zona Waktu: <code>{settings.timezone}</code>\n\n"
+                f"<i>Ubah angka/teks: /setconfig inactive_days_limit 7</i>"
             )
             await query.edit_message_text(text, reply_markup=_back_keyboard(buttons), parse_mode="HTML")
 
+        # ======================================================================
         # 10. SYSTEM LOGS
+        # ======================================================================
         elif action == "dash:logs":
             await query.answer()
             rows = await conn.fetch(
@@ -550,13 +693,100 @@ async def dashboard_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
                 """
             )
             log_lines = [
-                f"• [{r['created_at'].strftime('%d/%m %H:%M')}] <b>{r['action']}</b> "
-                f"(<code>{r['actor_telegram_id']}</code>)\n  <i>{html.escape((r['details'] or '-')[:70])}</i>"
+                f"• [{r['created_at'].strftime('%d/%m %H:%M')}] <b>{r['action']}</b>\n"
+                f"  <i>{html.escape((r['details'] or '-')[:70])}</i>"
                 for r in rows
             ] or ["• Belum ada log aktivitas."]
 
+            text = f"<b>📜 LOG AUDIT SISTEM</b>\n\n" + "\n".join(log_lines)
+            await query.edit_message_text(text, reply_markup=_back_keyboard(), parse_mode="HTML")
+
+        # ======================================================================
+        # 11. KAMUS & PANDUAN ADMIN
+        # ======================================================================
+        elif action == "dash:dictionary":
+            await query.answer()
             text = (
-                f"<b>[10. SYSTEM &amp; AUDIT LOGS]</b>\n"
-                f"━━━━━━━━━━━━━━━━━━━━\n" + "\n".join(log_lines)
+                f"<b>📚 KAMUS &amp; PANDUAN SISTEM {settings.circle_name}</b>\n\n"
+                "<b>1. Hierarki Jabatan (Role):</b>\n"
+                "• <b>Founder</b> — Pemilik penuh sistem (LEVEL 1).\n"
+                "• <b>Co-Founder &amp; Head Admin</b> — Kendali penuh staff, backup, &amp; aturan (LEVEL 2–3).\n"
+                "• <b>Administrator</b> — Kelola filter kata, event, announcement, ban/kick (LEVEL 4).\n"
+                "• <b>Moderator</b> — Warn, mute, purge pesan, &amp; tangani report (LEVEL 5).\n"
+                "• <b>Member</b> — Anggota resmi dengan VIP Card (LEVEL 6).\n\n"
+                "<b>2. Level Filter Kata Terlarang:</b>\n"
+                "• <b>Level 1 (Mild)</b> — Teguran verbal tanpa hapus pesan.\n"
+                "• <b>Level 2 (Moderate)</b> — Pesan dihapus + 1 Warning.\n"
+                "• <b>Level 3 (Severe)</b> — Pesan dihapus + Warning + Laporan ke Log.\n"
+                "• <b>Level 4 (Critical)</b> — Pesan dihapus + Warning + Mute otomatis.\n\n"
+                "<b>3. Istilah Fitur Utama:</b>\n"
+                "• <b>Verification Gate</b> — Mengunci anggota baru hingga menekan tombol verifikasi.\n"
+                "• <b>Face Claim (FC)</b> — Klaim visual karakter RP agar tidak kembar antar anggota.\n"
+                "• <b>Fix Typo Profile</b> — Perbaikan nama/bio anggota oleh admin jika salah ketik."
             )
             await query.edit_message_text(text, reply_markup=_back_keyboard(), parse_mode="HTML")
+
+
+async def handle_admin_interactive_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Menangkap input teks admin saat memperbaiki typo nama/bio anggota lewat tombol."""
+    if not update.message or not update.effective_user or not update.message.text:
+        return
+    if db.POOL is None:
+        return
+
+    mode = context.user_data.get("admin_awaiting")
+    if mode not in ("fix_name", "fix_bio"):
+        return
+
+    if not await _is_authorized_staff(update.effective_user.id):
+        context.user_data.pop("admin_awaiting", None)
+        return
+
+    raw = update.message.text.strip()
+    if "|" not in raw:
+        await update.message.reply_text(
+            f"Format harus pakai pemisah <code>|</code>.\nContoh: <code>{settings.member_id_prefix}-0002 | Teks Baru</code>",
+            parse_mode="HTML",
+        )
+        return
+
+    target_token, new_value = [p.strip() for p in raw.split("|", 1)]
+    target = await resolve_target_member(update, [target_token])
+    if not target:
+        await update.message.reply_text(
+            f"Anggota <code>{html.escape(target_token)}</code> tidak ditemukan. Kirim ulang dengan Member ID atau @username yang valid:",
+            parse_mode="HTML",
+        )
+        return
+
+    if mode == "fix_name":
+        if not new_value or len(new_value) > 64:
+            await update.message.reply_text("Nama baru harus 1–64 karakter. Kirim ulang:")
+            return
+        async with db.POOL.acquire() as conn:
+            await conn.execute("UPDATE users SET display_name = $1 WHERE id = $2", new_value, target["id"])
+        field_label = "Display Name"
+    else:
+        if not new_value or len(new_value) > 250:
+            await update.message.reply_text("Bio baru harus 1–250 karakter. Kirim ulang:")
+            return
+        async with db.POOL.acquire() as conn:
+            await conn.execute("UPDATE users SET bio = $1 WHERE id = $2", new_value, target["id"])
+        field_label = "Bio"
+
+    context.user_data.pop("admin_awaiting", None)
+    await log_moderation_action(
+        context,
+        update.effective_user,
+        "ADMIN_FIX_PROFILE_TYPO",
+        target_tg_id=target["telegram_id"],
+        details=f"{target['member_code']} ({field_label}) -> {new_value[:80]}",
+    )
+    await update.message.reply_text(
+        f"<b>✅ PROFIL ANGGOTA DIPERBAIKI</b>\n\n"
+        f"• Member ID: <code>{target['member_code']}</code>\n"
+        f"• Bagian Diubah: <b>{field_label}</b>\n"
+        f"• Nilai Baru: <b>{html.escape(new_value)}</b>",
+        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("« Kembali ke Panel Admin", callback_data="dash:home")]]),
+        parse_mode="HTML",
+    )
