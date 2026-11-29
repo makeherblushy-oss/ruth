@@ -177,7 +177,6 @@ async def verification_gate_callback(update: Update, context: ContextTypes.DEFAU
 
 
 async def route_interactive_text_inputs(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Menangani balasan teks saat user atau admin sedang mengedit profil via tombol."""
     if context.user_data.get("admin_awaiting"):
         await dashboard.handle_admin_interactive_input(update, context)
         return
@@ -273,6 +272,34 @@ async def job_daily_briefing(context: ContextTypes.DEFAULT_TYPE) -> None:
         logger.error("Gagal mengirim Daily Briefing otomatis: %s", exc)
 
 
+async def build_database_backup_buffer(conn) -> tuple[io.BytesIO, str, int]:
+    """Menyusun file JSON backup seluruh tabel utama database."""
+    tables = [
+        "roles",
+        "users",
+        "memberships",
+        "warnings",
+        "filter_categories",
+        "forbidden_words",
+        "filter_exemptions",
+        "events",
+        "characters",
+        "faceclaims",
+        "announcements",
+        "bot_settings",
+    ]
+    snapshot: dict[str, list[dict]] = {}
+    for tbl in tables:
+        rows = await conn.fetch(f"SELECT * FROM {tbl} ORDER BY 1 ASC")
+        snapshot[tbl] = [dict(r) for r in rows]
+
+    raw_json = json.dumps(snapshot, indent=2, default=str, ensure_ascii=False)
+    buf = io.BytesIO(raw_json.encode("utf-8"))
+    ts_label = datetime.now(ZoneInfo(settings.timezone)).strftime("%Y%m%d_%H%M")
+    buf.name = f"{settings.circle_name.lower()}_backup_{ts_label}.json"
+    return buf, ts_label, len(tables)
+
+
 async def job_weekly_maintenance_and_backup(context: ContextTypes.DEFAULT_TYPE) -> None:
     if db.POOL is None:
         return
@@ -315,42 +342,30 @@ async def job_weekly_maintenance_and_backup(context: ContextTypes.DEFAULT_TYPE) 
                 pass
 
         if auto_backup:
-            tables = [
-                "roles",
-                "users",
-                "memberships",
-                "warnings",
-                "filter_categories",
-                "forbidden_words",
-                "filter_exemptions",
-                "events",
-                "characters",
-                "faceclaims",
-                "announcements",
-                "bot_settings",
-            ]
-            snapshot: dict[str, list[dict]] = {}
-            for tbl in tables:
-                rows = await conn.fetch(f"SELECT * FROM {tbl} ORDER BY 1 ASC")
-                snapshot[tbl] = [dict(r) for r in rows]
-
-            raw_json = json.dumps(snapshot, indent=2, default=str, ensure_ascii=False)
-            buf = io.BytesIO(raw_json.encode("utf-8"))
-            ts_label = datetime.now(ZoneInfo(settings.timezone)).strftime("%Y%m%d_%H%M")
-            buf.name = f"{settings.circle_name.lower()}_auto_backup_{ts_label}.json"
-
+            buf, ts_label, table_count = await build_database_backup_buffer(conn)
+            caption = (
+                f"<b>{settings.circle_name} • WEEKLY AUTO-BACKUP (PM)</b>\n\n"
+                f"• Timestamp: <code>{ts_label} ({settings.timezone})</code>\n"
+                f"• Cakupan: <b>{table_count} Tabel Database</b>\n"
+                "• Status: <i>Tersimpan otomatis ke PM Co-Founder.</i>"
+            )
             try:
                 await context.bot.send_document(
-                    chat_id=settings.log_group_id,
+                    chat_id=settings.owner_id,
                     document=buf,
-                    caption=(
-                        f"<b>{settings.circle_name} • WEEKLY AUTO-BACKUP</b>\n"
-                        f"Timestamp: <code>{ts_label} ({settings.timezone})</code>"
+                    caption=caption,
+                    parse_mode="HTML",
+                )
+                await context.bot.send_message(
+                    chat_id=settings.log_group_id,
+                    text=(
+                        f"<b>{settings.circle_name} • BACKUP DISPATCHED</b>\n"
+                        f"Snapshot mingguan <code>{ts_label}</code> telah dikirim ke PM Co-Founder."
                     ),
                     parse_mode="HTML",
                 )
             except Exception as exc:
-                logger.error("Gagal mengirim auto-backup mingguan: %s", exc)
+                logger.error("Gagal mengirim auto-backup mingguan ke PM OWNER_ID: %s", exc)
 
 
 async def global_error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -380,7 +395,6 @@ async def ping_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 async def _sync_owner_cofounder_role() -> None:
-    """Memastikan akun pemegang OWNER_ID otomatis memiliki role Co-Founder di database."""
     if db.POOL is None:
         return
     async with db.POOL.acquire() as conn:
@@ -419,7 +433,7 @@ async def on_startup(application) -> None:
         )
         logger.info("Seluruh Scheduled Jobs aktif (Timezone: %s).", settings.timezone)
 
-    logger.info("Sistem %s aktif. Seluruh modul & Co-Founder OWNER_ID siap.", settings.circle_name)
+    logger.info("Sistem %s aktif. Auto-backup mingguan ke PM siap.", settings.circle_name)
 
 
 def main() -> None:
@@ -430,7 +444,6 @@ def main() -> None:
         .build()
     )
 
-    # Prioritas -1: Blokir grup di luar daftar ALLOWED_GROUP_IDS
     app.add_handler(MessageHandler(filters.ALL, enforce_allowed_groups), group=-1)
 
     # 01. MEMBER MANAGEMENT
@@ -525,12 +538,12 @@ def main() -> None:
     app.add_handler(ChatMemberHandler(track_chat_member_updates, ChatMemberHandler.CHAT_MEMBER))
     app.add_handler(CallbackQueryHandler(verification_gate_callback, pattern=r"^vgate:"))
 
-    # 08 & 09. INLINE BUTTON CALLBACKS (MEMBER HUB + ADMIN DASHBOARD)
+    # 08 & 09. INLINE BUTTON CALLBACKS
     app.add_handler(CommandHandler("dashboard", dashboard.dashboard_cmd))
     app.add_handler(CallbackQueryHandler(member_callbacks.member_callback, pattern=r"^mem:"))
     app.add_handler(CallbackQueryHandler(dashboard.dashboard_callback, pattern=r"^dash:"))
 
-    # 10. SYSTEM & UTILITY (TERMASUK /addadmin, /setrole, /fixprofile)
+    # 10. SYSTEM & UTILITY
     app.add_handler(CommandHandler("ping", ping_cmd))
     app.add_handler(CommandHandler("status", utility.status_cmd))
     app.add_handler(CommandHandler("serverinfo", utility.serverinfo_cmd))
@@ -543,7 +556,7 @@ def main() -> None:
     app.add_handler(CommandHandler("setrole", utility.setrole_cmd))
     app.add_handler(CommandHandler("fixprofile", utility.fixprofile_cmd))
 
-    # Group 0: Interactive Input Listener (Edit Nama/Bio & Fix Typo via Tombol)
+    # Group 0: Interactive Input Listener
     app.add_handler(
         MessageHandler((~filters.COMMAND) & filters.TEXT, route_interactive_text_inputs),
         group=0,
