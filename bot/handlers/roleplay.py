@@ -1,6 +1,5 @@
 import html
 import io
-import json
 import random
 from datetime import datetime
 from zoneinfo import ZoneInfo
@@ -8,67 +7,66 @@ from telegram import Update
 from telegram.ext import ContextTypes
 from bot import database as db
 from bot.config import settings
-from bot.utils.permissions import get_member_record, require_member, resolve_target_member
+from bot.utils.permissions import get_member_record, require_member
 
-_RP_STARTERS = [
-    "Hujan deras mengguyur distrik pelabuhan saat pintu ruang rapat rahasia diketuk tiga kali tepat pukul 02.00 dini hari.",
-    "Sebuah amplop hitam tanpa nama tergeletak di atas meja kerjamu, berisi foto lokasi pertemuan malam ini.",
-    "Lampu gedung utama mendadak padam selama sepuluh detik—dan saat menyala kembali, satu berkas penting telah lenyap.",
-    "Di lantai teratas gedung tua kota, dua pihak yang lama berseteru akhirnya duduk di meja yang sama tanpa pengawal.",
-    "Pesan terenkripsi masuk ke ponselmu: 'Jangan percaya siapa pun di ruangan ini sampai fajar tiba.'",
+_ACTIVE_SCENES: dict[int, dict] = {}
+
+_SCENE_SETTINGS: list[str] = [
+    "Rooftop gedung pencakar langit pukul 02:15 dini hari di bawah hujan tipis tanpa payung.",
+    "Ruang arsip pribadi bercahaya lampu meja redup dengan dua berkas rahasia di atas meja.",
+    "Koridor stasiun bawah tanah terakhir setelah kereta penghabisan baru saja berangkat.",
+    "Balkon lantai atas sebuah gala malam yang sunyi, jauh dari keramaian tamu.",
 ]
 
-# Buffer perekam sesi RP aktif per chat_id:
-# chat_id -> {"title": str, "started_by": str, "started_at": datetime, "entries": list[str]}
-_ACTIVE_RP_SESSIONS: dict[int, dict] = {}
+_STARTERS: list[str] = [
+    "Ia menatap layar ponsel yang baru saja padam, lalu menghela napas pelan. “Kau datang lebih lambat dari kesepakatan awal.”",
+    "Dua cangkir kopi hitam di atas meja sudah nyaris dingin ketika pintu ruangan akhirnya terbuka tanpa suara.",
+    "“Jika kau berniat membatalkan rencana malam ini,” ujarnya tanpa menoleh, “katakan sekarang sebelum semuanya terlambat.”",
+]
 
 
 @require_member
 async def character_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Format: /character Nama Karakter | Bio / Latar Belakang Karakter"""
     if not update.message or db.POOL is None:
         return
 
     raw = " ".join(context.args).strip()
-    if "|" not in raw:
+    if not raw:
         await update.message.reply_text(
-            "Format: <code>/character Nama Karakter | Bio atau Latar Belakang</code>\n"
-            "Contoh: <code>/character Damian Vance | Mantan konsultan intelijen berusia 29 tahun.</code>",
+            "Format: <code>/character Nama Karakter | Bio Singkat Karakter</code>",
             parse_mode="HTML",
         )
         return
 
-    char_name, char_bio = [p.strip() for p in raw.split("|", 1)]
-    if not char_name or len(char_name) > 100:
-        await update.message.reply_text("Nama karakter wajib diisi (maksimal 100 karakter).")
+    if "|" in raw:
+        char_name, char_bio = [p.strip() for p in raw.split("|", 1)]
+    else:
+        char_name, char_bio = raw, "-"
+
+    if not char_name or len(char_name) > 80:
+        await update.message.reply_text("Nama karakter maksimal 80 karakter.")
         return
 
     member = context.user_data["member"]
     async with db.POOL.acquire() as conn:
-        existing_id = await conn.fetchval("SELECT id FROM characters WHERE user_id = $1", member["id"])
-        if existing_id:
-            await conn.execute(
-                "UPDATE characters SET char_name = $1, bio = $2 WHERE id = $3",
-                char_name,
-                char_bio,
-                existing_id,
-            )
-            status_msg = "Profil karakter diperbarui"
-        else:
-            await conn.execute(
-                "INSERT INTO characters (user_id, char_name, bio) VALUES ($1, $2, $3)",
-                member["id"],
-                char_name,
-                char_bio,
-            )
-            status_msg = "Profil karakter dibuat"
+        await conn.execute(
+            """
+            INSERT INTO characters (user_id, char_name, bio)
+            VALUES ($1, $2, $3)
+            ON CONFLICT (user_id) DO UPDATE
+            SET char_name = EXCLUDED.char_name, bio = EXCLUDED.bio
+            """,
+            member["id"],
+            char_name,
+            char_bio[:300],
+        )
 
     await update.message.reply_text(
-        f"<b>[{settings.circle_name} — RP CHARACTER DOSSIER]</b>\n"
-        f"Status: <b>{status_msg}</b>\n"
+        f"<b>{settings.circle_name} • CHARACTER REGISTERED</b>\n\n"
         f"• Owner: <code>{member['member_code']}</code>\n"
         f"• Character: <b>{html.escape(char_name)}</b>\n"
-        f"• Bio: <i>{html.escape(char_bio)}</i>",
+        f"• Bio: <i>{html.escape(char_bio[:300])}</i>\n\n"
+        "<i>Nama karakter otomatis ditampilkan pada VIP Card (/card).</i>",
         parse_mode="HTML",
     )
 
@@ -78,34 +76,30 @@ async def mycharacter_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     if not update.message or db.POOL is None:
         return
 
-    target = await resolve_target_member(update, context.args) or context.user_data["member"]
+    member = context.user_data["member"]
     async with db.POOL.acquire() as conn:
         char = await conn.fetchrow(
-            "SELECT id, char_name, bio, relations FROM characters WHERE user_id = $1",
-            target["id"],
+            "SELECT char_name, bio FROM characters WHERE user_id = $1",
+            member["id"],
         )
-        fc = await conn.fetchval("SELECT face_name FROM faceclaims WHERE user_id = $1", target["id"])
+        fc = await conn.fetchval(
+            "SELECT face_name FROM faceclaims WHERE user_id = $1",
+            member["id"],
+        )
 
     if not char:
         await update.message.reply_text(
-            f"<code>{target['member_code']}</code> belum membuat karakter RP. Gunakan <code>/character</code>.",
+            "Lu belum mendaftarkan karakter RP. Gunakan <code>/character Nama | Bio</code>.",
             parse_mode="HTML",
         )
         return
 
-    relations_raw = char["relations"]
-    relations_dict = json.loads(relations_raw) if isinstance(relations_raw, str) else (relations_raw or {})
-    rel_lines = [f"  - <b>{html.escape(k)}</b>: {html.escape(v)}" for k, v in relations_dict.items()]
-    rel_block = "\n".join(rel_lines) if rel_lines else "  - Belum ada relasi terdaftar."
-
     await update.message.reply_text(
-        f"<b>[{settings.circle_name} — CHARACTER SHEET]</b>\n"
-        f"━━━━━━━━━━━━━━━━━━━━\n"
-        f"• Handler: <code>{target['member_code']}</code> ({html.escape(target['display_name'])})\n"
-        f"• Character Name: <b>{html.escape(char['char_name'])}</b>\n"
+        f"<b>{settings.circle_name} • CHARACTER SHEET</b>\n\n"
+        f"• Player: <code>{member['member_code']}</code>\n"
+        f"• Character: <b>{html.escape(char['char_name'])}</b>\n"
         f"• Face Claim: <b>{html.escape(fc or 'Unclaimed')}</b>\n"
-        f"• Bio: <i>{html.escape(char['bio'] or '-')}</i>\n"
-        f"• Relations:\n{rel_block}",
+        f"• Bio: <i>{html.escape(char['bio'] or '-')}</i>",
         parse_mode="HTML",
     )
 
@@ -116,15 +110,15 @@ async def claim_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
 
     face_name = " ".join(context.args).strip()
-    if not face_name or len(face_name) > 100:
-        await update.message.reply_text("Format: <code>/claim [Nama Face Claim / Visual]</code>", parse_mode="HTML")
+    if not face_name or len(face_name) > 80:
+        await update.message.reply_text("Format: <code>/claim [Nama Visual / Face Claim]</code>", parse_mode="HTML")
         return
 
     member = context.user_data["member"]
     async with db.POOL.acquire() as conn:
         taken_by = await conn.fetchrow(
             """
-            SELECT u.member_code, f.face_name
+            SELECT u.member_code, u.display_name
             FROM faceclaims f
             JOIN users u ON f.user_id = u.id
             WHERE LOWER(f.face_name) = LOWER($1) AND f.user_id != $2
@@ -134,29 +128,24 @@ async def claim_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         )
         if taken_by:
             await update.message.reply_text(
-                f"Face claim <b>{html.escape(taken_by['face_name'])}</b> sudah diklaim oleh "
-                f"<code>{taken_by['member_code']}</code>.",
+                f"Face Claim <b>{html.escape(face_name)}</b> sudah diklaim oleh "
+                f"<code>{taken_by['member_code']}</code> ({html.escape(taken_by['display_name'])}).",
                 parse_mode="HTML",
             )
             return
 
-        char_id = await conn.fetchval("SELECT id FROM characters WHERE user_id = $1", member["id"])
         await conn.execute(
             """
-            INSERT INTO faceclaims (user_id, character_id, face_name, claimed_at)
-            VALUES ($1, $2, $3, NOW())
-            ON CONFLICT (user_id) DO UPDATE SET
-                character_id = EXCLUDED.character_id,
-                face_name = EXCLUDED.face_name,
-                claimed_at = NOW()
+            INSERT INTO faceclaims (user_id, face_name)
+            VALUES ($1, $2)
+            ON CONFLICT (user_id) DO UPDATE SET face_name = EXCLUDED.face_name
             """,
             member["id"],
-            char_id,
             face_name,
         )
 
     await update.message.reply_text(
-        f"Face claim <b>{html.escape(face_name)}</b> resmi dikunci untuk <code>{member['member_code']}</code>.",
+        f"Face Claim <b>{html.escape(face_name)}</b> berhasil dikunci untuk <code>{member['member_code']}</code>.",
         parse_mode="HTML",
     )
 
@@ -168,19 +157,13 @@ async def unclaim_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
     member = context.user_data["member"]
     async with db.POOL.acquire() as conn:
-        removed = await conn.fetchval(
-            "DELETE FROM faceclaims WHERE user_id = $1 RETURNING face_name",
-            member["id"],
-        )
+        res = await conn.execute("DELETE FROM faceclaims WHERE user_id = $1", member["id"])
 
-    if not removed:
-        await update.message.reply_text("Lu tidak memiliki face claim aktif untuk dilepas.")
+    if res == "DELETE 0":
+        await update.message.reply_text("Lu tidak memiliki Face Claim aktif untuk dilepas.")
         return
 
-    await update.message.reply_text(
-        f"Face claim <b>{html.escape(removed)}</b> telah dilepas dari <code>{member['member_code']}</code>.",
-        parse_mode="HTML",
-    )
+    await update.message.reply_text("Face Claim lu telah dilepas dan tersedia kembali.")
 
 
 @require_member
@@ -191,23 +174,22 @@ async def claims_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     async with db.POOL.acquire() as conn:
         rows = await conn.fetch(
             """
-            SELECT f.face_name, u.member_code, u.display_name, c.char_name
+            SELECT f.face_name, u.member_code, u.display_name
             FROM faceclaims f
             JOIN users u ON f.user_id = u.id
-            LEFT JOIN characters c ON f.character_id = c.id
             ORDER BY f.face_name ASC
+            LIMIT 50
             """
         )
 
     if not rows:
-        await update.message.reply_text("Daftar face claim masih kosong.")
+        await update.message.reply_text("Belum ada Face Claim yang diklaim.")
         return
 
-    lines = [f"<b>[{settings.circle_name} — REGISTERED FACE CLAIMS ({len(rows)})]</b>\n"]
+    lines = [f"<b>{settings.circle_name} • RESERVED FACE CLAIMS ({len(rows)})</b>\n"]
     for r in rows:
-        char_info = f" ({html.escape(r['char_name'])})" if r["char_name"] else ""
         lines.append(
-            f"• <b>{html.escape(r['face_name'])}</b> — <code>{r['member_code']}</code>{char_info}"
+            f"• <b>{html.escape(r['face_name'])}</b> — <code>{r['member_code']}</code> ({html.escape(r['display_name'])})"
         )
 
     await update.message.reply_text("\n".join(lines), parse_mode="HTML")
@@ -218,23 +200,16 @@ async def plot_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.message:
         return
 
-    plot_desc = " ".join(context.args).strip()
-    if not plot_desc:
-        await update.message.reply_text(
-            "Format: <code>/plot [Genre / Premis plot yang dicari]</code>",
-            parse_mode="HTML",
-        )
+    premise = " ".join(context.args).strip()
+    if not premise:
+        await update.message.reply_text("Format: <code>/plot [Premis atau Ide Alur RP]</code>", parse_mode="HTML")
         return
 
     member = context.user_data["member"]
-    uname = f"@{member['username']}" if member["username"] else html.escape(member["display_name"])
-    await context.bot.send_message(
-        chat_id=settings.main_group_id,
-        text=(
-            f"<b>[{settings.circle_name} — RP PLOT REQUEST]</b>\n"
-            f"Handler: <code>{member['member_code']}</code> ({uname})\n"
-            f"Premis: {html.escape(plot_desc)}"
-        ),
+    await update.message.reply_text(
+        f"<b>{settings.circle_name} • RP PLOT PROPOSAL</b>\n\n"
+        f"• Author: <code>{member['member_code']}</code> (<b>{html.escape(member['display_name'])}</b>)\n"
+        f"• Premis: {html.escape(premise)}",
         parse_mode="HTML",
     )
 
@@ -244,14 +219,12 @@ async def looking_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     if not update.message:
         return
 
-    note = " ".join(context.args).strip() or "Terbuka untuk interaksi bebas / slow-burn RP."
+    note = " ".join(context.args).strip() or "Terbuka untuk alur bebas / improvisasi."
     member = context.user_data["member"]
-    uname = f"@{member['username']}" if member["username"] else html.escape(member["display_name"])
-
     await update.message.reply_text(
-        f"<b>[{settings.circle_name} — LOOKING FOR INTERACTION]</b>\n"
-        f"• Member: <code>{member['member_code']}</code> ({uname})\n"
-        f"• Status: <i>{html.escape(note)}</i>",
+        f"<b>{settings.circle_name} • LOOKING FOR RP PARTNER</b>\n\n"
+        f"• Member: <code>{member['member_code']}</code> (<b>{html.escape(member['display_name'])}</b>)\n"
+        f"• Preferensi: {html.escape(note)}",
         parse_mode="HTML",
     )
 
@@ -261,10 +234,9 @@ async def starter_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     if not update.message:
         return
 
-    starter_text = random.choice(_RP_STARTERS)
+    s = random.choice(_STARTERS)
     await update.message.reply_text(
-        f"<b>[{settings.circle_name} — RP SCENE STARTER]</b>\n"
-        f"<i>{html.escape(starter_text)}</i>",
+        f"<b>{settings.circle_name} • RP STARTER</b>\n\n<i>{html.escape(s)}</i>",
         parse_mode="HTML",
     )
 
@@ -274,185 +246,92 @@ async def scene_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.message:
         return
 
-    raw = " ".join(context.args).strip()
-    if "|" not in raw:
-        await update.message.reply_text(
-            "Format: <code>/scene Lokasi &amp; Waktu | Narasi pembuka scene</code>",
-            parse_mode="HTML",
-        )
-        return
-
-    setting_info, narration = [p.strip() for p in raw.split("|", 1)]
-    member = context.user_data["member"]
-
+    sc = random.choice(_SCENE_SETTINGS)
     await update.message.reply_text(
-        f"<b>[{settings.circle_name} — ACTIVE SCENE]</b>\n"
-        f"📍 <b>{html.escape(setting_info.upper())}</b>\n"
-        f"━━━━━━━━━━━━━━━━━━━━\n"
-        f"{html.escape(narration)}\n\n"
-        f"<i>Initiated by {member['member_code']}</i>",
+        f"<b>{settings.circle_name} • SCENE SETTING</b>\n\n{html.escape(sc)}",
         parse_mode="HTML",
     )
 
 
 @require_member
 async def relationship_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not update.message or db.POOL is None:
+    if not update.message:
         return
 
     raw = " ".join(context.args).strip()
     if "|" not in raw:
         await update.message.reply_text(
-            "Format: <code>/relationship Nama Karakter Target | Status Relasi</code>",
+            "Format: <code>/relationship Karakter A & Karakter B | Status Dinamika</code>",
             parse_mode="HTML",
         )
         return
 
-    target_char, rel_status = [p.strip() for p in raw.split("|", 1)]
-    member = context.user_data["member"]
-
-    async with db.POOL.acquire() as conn:
-        row = await conn.fetchrow("SELECT id, char_name, relations FROM characters WHERE user_id = $1", member["id"])
-        if not row:
-            await update.message.reply_text("Buat karakter dulu dengan <code>/character</code>.", parse_mode="HTML")
-            return
-
-        current_rel = row["relations"]
-        rel_dict = json.loads(current_rel) if isinstance(current_rel, str) else (current_rel or {})
-        rel_dict[target_char] = rel_status
-
-        await conn.execute(
-            "UPDATE characters SET relations = $1::jsonb WHERE id = $2",
-            json.dumps(rel_dict),
-            row["id"],
-        )
-
+    pair, status_rel = [p.strip() for p in raw.split("|", 1)]
     await update.message.reply_text(
-        f"Relasi karakter <b>{html.escape(row['char_name'])}</b> dengan "
-        f"<b>{html.escape(target_char)}</b> ditetapkan sebagai: <b>{html.escape(rel_status)}</b>.",
+        f"<b>{settings.circle_name} • CHARACTER DYNAMIC</b>\n\n"
+        f"• Karakter: <b>{html.escape(pair)}</b>\n"
+        f"• Dinamika: {html.escape(status_rel)}",
         parse_mode="HTML",
     )
 
 
 @require_member
 async def startscene_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Memulai perekaman log percakapan RP pada chat saat ini untuk diekspor via /endscene."""
     if not update.message or not update.effective_chat:
         return
 
     chat_id = update.effective_chat.id
-    if chat_id in _ACTIVE_RP_SESSIONS:
-        cur = _ACTIVE_RP_SESSIONS[chat_id]
-        await update.message.reply_text(
-            f"Sesi perekaman <b>{html.escape(cur['title'])}</b> masih berjalan ({len(cur['entries'])} baris). "
-            "Gunakan <code>/endscene</code> untuk mengakhiri dan mengekspor.",
-            parse_mode="HTML",
-        )
+    if chat_id in _ACTIVE_SCENES:
+        await update.message.reply_text("Sesi perekaman RP sudah aktif di chat ini. Gunakan /endscene untuk mengakhiri.")
         return
 
     title = " ".join(context.args).strip() or "Untitled RP Session"
-    member = context.user_data["member"]
-    now_local = datetime.now(ZoneInfo(settings.timezone))
-
-    _ACTIVE_RP_SESSIONS[chat_id] = {
+    tz = ZoneInfo(settings.timezone)
+    _ACTIVE_SCENES[chat_id] = {
         "title": title,
-        "started_by": f"{member['member_code']} ({member['display_name']})",
-        "started_at": now_local,
-        "entries": [],
+        "started_at": datetime.now(tz).strftime("%Y-%m-%d %H:%M"),
+        "lines": [],
     }
-
     await update.message.reply_text(
-        f"<b>[{settings.circle_name} — RP SCENE RECORDER STARTED]</b>\n"
-        f"• Judul Scene: <b>{html.escape(title)}</b>\n"
-        f"• Initiator: <code>{member['member_code']}</code>\n"
-        f"• Mulai: <code>{now_local.strftime('%d %b %Y %H:%M')} ({settings.timezone})</code>\n\n"
-        "Seluruh balasan non-command akan direkam. Ketik <code>/endscene</code> untuk ekspor transkrip <code>.txt</code>.",
+        f"<b>{settings.circle_name} • SCENE RECORDER STARTED</b>\n\n"
+        f"• Judul Sesi: <b>{html.escape(title)}</b>\n"
+        "Seluruh balasan teks di chat ini akan direkam hingga perintah <code>/endscene</code> dijalankan.",
         parse_mode="HTML",
     )
 
 
-async def record_rp_scene_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Watcher pasif (group=2) yang merekam pesan apabila sesi /startscene aktif di chat tersebut."""
-    if not update.message or not update.effective_chat or not update.effective_user:
-        return
-    if update.effective_user.is_bot:
-        return
-
-    chat_id = update.effective_chat.id
-    session = _ACTIVE_RP_SESSIONS.get(chat_id)
-    if not session:
-        return
-
-    raw_text = (update.message.text or update.message.caption or "").strip()
-    if not raw_text:
-        return
-
-    now_local = datetime.now(ZoneInfo(settings.timezone)).strftime("%H:%M:%S")
-    rec = await get_member_record(update.effective_user.id)
-
-    speaker_label = update.effective_user.full_name
-    if rec and db.POOL is not None:
-        async with db.POOL.acquire() as conn:
-            char_name = await conn.fetchval("SELECT char_name FROM characters WHERE user_id = $1", rec["id"])
-        if char_name:
-            speaker_label = f"{char_name} [{rec['member_code']}]"
-        else:
-            speaker_label = f"{rec['display_name']} [{rec['member_code']}]"
-
-    session["entries"].append(f"[{now_local}] {speaker_label}:\n{raw_text}\n")
-
-
 @require_member
 async def endscene_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Menghentikan sesi perekaman RP, menyimpan ringkasan ke arsip DB, dan mengirim file .txt."""
     if not update.message or not update.effective_chat:
         return
 
     chat_id = update.effective_chat.id
-    session = _ACTIVE_RP_SESSIONS.pop(chat_id, None)
+    session = _ACTIVE_SCENES.pop(chat_id, None)
     if not session:
-        await update.message.reply_text("Tidak ada sesi perekaman scene yang sedang aktif di chat ini.")
+        await update.message.reply_text("Tidak ada sesi RP yang sedang direkam di chat ini.")
         return
 
-    member = context.user_data["member"]
-    ended_at = datetime.now(ZoneInfo(settings.timezone))
-    entries = session["entries"]
+    lines = session["lines"]
+    if not lines:
+        await update.message.reply_text("Sesi dihentikan, tetapi belum ada teks RP yang terekam.")
+        return
 
     header = (
-        f"====================================================\n"
-        f"{settings.circle_name.upper()} — ROLEPLAY SCENE TRANSCRIPT\n"
-        f"====================================================\n"
-        f"Title      : {session['title']}\n"
-        f"Started By : {session['started_by']}\n"
-        f"Start Time : {session['started_at'].strftime('%Y-%m-%d %H:%M:%S')} ({settings.timezone})\n"
-        f"End Time   : {ended_at.strftime('%Y-%m-%d %H:%M:%S')} ({settings.timezone})\n"
-        f"Total Turns: {len(entries)}\n"
-        f"====================================================\n\n"
+        f"{settings.circle_name} — RP TRANSCRIPT\n"
+        f"Title: {session['title']}\n"
+        f"Started: {session['started_at']} ({settings.timezone})\n"
+        f"Total Turns: {len(lines)}\n\n"
     )
-    body = "\n".join(entries) if entries else "(Tidak ada dialog yang terekam selama sesi ini.)\n"
-    full_transcript = header + body
-
-    if db.POOL is not None:
-        async with db.POOL.acquire() as conn:
-            await conn.execute(
-                """
-                INSERT INTO notifications (event_type, recipient_id, payload)
-                VALUES ('RP_SCENE_TRANSCRIPT', $1, $2)
-                """,
-                member["id"],
-                f"{session['title']} ({len(entries)} turns)",
-            )
-
-    safe_slug = "".join(c if c.isalnum() else "_" for c in session["title"].lower())[:32].strip("_") or "scene"
-    buf = io.BytesIO(full_transcript.encode("utf-8"))
-    buf.name = f"{settings.circle_name.lower()}_{safe_slug}_{ended_at.strftime('%Y%m%d_%H%M')}.txt"
+    content = header + "\n\n".join(lines)
+    buf = io.BytesIO(content.encode("utf-8"))
+    safe_name = "".join(c if c.isalnum() else "_" for c in session["title"])[:30] or "scene"
+    buf.name = f"{safe_name}_transcript.txt"
 
     await update.message.reply_document(
         document=buf,
         caption=(
-            f"<b>[{settings.circle_name} — RP SCENE EXPORTED]</b>\n"
-            f"• Judul: <b>{html.escape(session['title'])}</b>\n"
-            f"• Total Giliran: <b>{len(entries)}</b> pesan"
+            f"<b>{settings.circle_name} • SCENE ARCHIVED</b>\n"
+            f"Judul: <b>{html.escape(session['title'])}</b> ({len(lines)} balasan)"
         ),
         parse_mode="HTML",
     )
@@ -460,38 +339,36 @@ async def endscene_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
 @require_member
 async def archive_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not update.message or db.POOL is None:
+    if not update.message or not update.effective_chat:
         return
 
-    member = context.user_data["member"]
-    replied_text = (
-        (update.message.reply_to_message.text or update.message.reply_to_message.caption)
-        if update.message.reply_to_message
-        else ""
-    )
-    arg_text = " ".join(context.args).strip()
-    archive_body = (replied_text or arg_text).strip()
-
-    if not archive_body:
-        await update.message.reply_text(
-            "Balas pesan scene RP dengan <code>/archive</code> atau ketik <code>/archive [Judul - Ringkasan]</code>.",
-            parse_mode="HTML",
-        )
+    session = _ACTIVE_SCENES.get(update.effective_chat.id)
+    if not session:
+        await update.message.reply_text("Tidak ada sesi aktif. Mulai perekaman dengan <code>/startscene [Judul]</code>.", parse_mode="HTML")
         return
-
-    async with db.POOL.acquire() as conn:
-        arc_id = await conn.fetchval(
-            """
-            INSERT INTO notifications (event_type, recipient_id, payload)
-            VALUES ('RP_ARCHIVE', $1, $2)
-            RETURNING id
-            """,
-            member["id"],
-            archive_body[:2000],
-        )
 
     await update.message.reply_text(
-        f"<b>[{settings.circle_name} — RP ARCHIVE SAVED #{arc_id}]</b>\n"
-        f"Disimpan oleh <code>{member['member_code']}</code>.",
+        f"Sesi <b>{html.escape(session['title'])}</b> sedang berjalan ({len(session['lines'])} balasan terekam).",
         parse_mode="HTML",
     )
+
+
+async def record_rp_scene_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.message or not update.effective_chat or not update.effective_user:
+        return
+
+    session = _ACTIVE_SCENES.get(update.effective_chat.id)
+    if not session:
+        return
+
+    text = (update.message.text or update.message.caption or "").strip()
+    if not text:
+        return
+
+    rec = await get_member_record(update.effective_user.id)
+    sender_label = (
+        f"[{rec['member_code']}] {rec['display_name']}"
+        if rec
+        else update.effective_user.full_name
+    )
+    session["lines"].append(f"{sender_label}:\n{text}")
