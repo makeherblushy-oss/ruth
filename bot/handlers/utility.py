@@ -11,6 +11,7 @@ from bot.config import settings
 from bot.handlers.dashboard import DYNAMIC_CONFIG_DEFAULTS, set_dynamic_setting
 from bot.utils.permissions import (
     ROLE_LEVELS,
+    is_owner,
     log_moderation_action,
     require_member,
     require_role,
@@ -252,7 +253,7 @@ async def addadmin_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     if not target:
         await update.message.reply_text(
             f"Format: <code>/addadmin [user/ID/{settings.member_id_prefix}-0002] [Role Opsional]</code>\n"
-            "Contoh: <code>/addadmin @username</code> atau <code>/addadmin RTH-0002 Head Administrator</code>",
+            f"Contoh: <code>/addadmin @username</code> atau <code>/addadmin {settings.member_id_prefix}-0002 Head Administrator</code>",
             parse_mode="HTML",
         )
         return
@@ -264,17 +265,17 @@ async def addadmin_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         (r_name for r_name in ROLE_LEVELS if r_name.lower() == requested_role.lower()),
         None,
     )
-    if not matched_role or matched_role in ("Founder", "Member"):
+    if not matched_role or matched_role == "Member":
         await update.message.reply_text(
-            "Role admin valid: <code>Co-Founder</code>, <code>Head Administrator</code>, "
+            "Role admin valid: <code>Founder</code>, <code>Co-Founder</code>, <code>Head Administrator</code>, "
             "<code>Administrator</code>, <code>Moderator</code>",
             parse_mode="HTML",
         )
         return
 
-    actor_lvl = 1 if actor.id == settings.owner_id else (actor_member["hierarchy_level"] or 6)
+    actor_lvl = 1 if is_owner(actor.id) else (actor_member["hierarchy_level"] or 6)
     target_new_lvl = ROLE_LEVELS[matched_role]
-    if actor_lvl >= target_new_lvl and actor.id != settings.owner_id:
+    if actor_lvl >= target_new_lvl and not is_owner(actor.id):
         await update.message.reply_text("Jabatan lu tidak cukup tinggi untuk mengangkat role tersebut.")
         return
 
@@ -313,7 +314,7 @@ async def setrole_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     if not target:
         await update.message.reply_text(
             f"Format: <code>/setrole [user/ID/{settings.member_id_prefix}-0001] [Nama Role]</code>\n"
-            "Role valid: Co-Founder, Head Administrator, Administrator, Moderator, Member",
+            "Role valid: Founder, Co-Founder, Head Administrator, Administrator, Moderator, Member",
             parse_mode="HTML",
         )
         return
@@ -325,18 +326,18 @@ async def setrole_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         (r_name for r_name in ROLE_LEVELS if r_name.lower() == requested_role.lower()),
         None,
     )
-    if not matched_role or matched_role == "Founder":
+    if not matched_role:
         await update.message.reply_text(
             "Role tidak valid.\n"
-            "Pilihan: <code>Co-Founder</code>, <code>Head Administrator</code>, "
+            "Pilihan: <code>Founder</code>, <code>Co-Founder</code>, <code>Head Administrator</code>, "
             "<code>Administrator</code>, <code>Moderator</code>, <code>Member</code>",
             parse_mode="HTML",
         )
         return
 
-    actor_lvl = 1 if actor.id == settings.owner_id else (actor_member["hierarchy_level"] or 6)
+    actor_lvl = 1 if is_owner(actor.id) else (actor_member["hierarchy_level"] or 6)
     target_new_lvl = ROLE_LEVELS[matched_role]
-    if actor_lvl >= target_new_lvl and actor.id != settings.owner_id:
+    if actor_lvl >= target_new_lvl and not is_owner(actor.id):
         await update.message.reply_text("Lu tidak bisa menetapkan jabatan yang setara atau lebih tinggi dari jabatan lu.")
         return
 
