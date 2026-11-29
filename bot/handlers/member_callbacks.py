@@ -3,370 +3,289 @@ from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import ContextTypes
 from bot import database as db
 from bot.config import settings
-from bot.handlers.member import (
-    build_member_hub_keyboard,
-    build_profile_keyboard,
-    fetch_avatar_bytes,
-    format_profile_caption,
-    generate_next_member_code,
-    get_character_name,
-    is_staff_record,
-)
-from bot.utils.card_generator import generate_member_card
-from bot.utils.permissions import get_member_record, is_owner
+from bot.handlers.dashboard import get_dynamic_setting
+from bot.utils.card_generator import generate_vip_card
+from bot.utils.permissions import get_member_record
+from bot.utils.ui_helper import edit_tracked_panel, smart_render
+
+
+def member_home_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("🪪 Profil Saya", callback_data="mem:profile"),
+                InlineKeyboardButton("💳 VIP Card", callback_data="mem:card"),
+            ],
+            [
+                InlineKeyboardButton("🏆 Rank & Top", callback_data="mem:rank"),
+                InlineKeyboardButton("📜 Peraturan", callback_data="mem:rules"),
+            ],
+            [
+                InlineKeyboardButton("👑 Daftar Staff", callback_data="mem:staff"),
+                InlineKeyboardButton("🎭 Karakter RP", callback_data="mem:char"),
+            ],
+            [
+                InlineKeyboardButton("✏️ Edit Nama", callback_data="mem:edit_name"),
+                InlineKeyboardButton("📝 Edit Bio", callback_data="mem:edit_bio"),
+            ],
+        ]
+    )
+
+
+def _back_to_member_kb(extra: list[list[InlineKeyboardButton]] | None = None) -> InlineKeyboardMarkup:
+    rows = list(extra) if extra else []
+    rows.append([InlineKeyboardButton("⬅ Kembali ke Menu", callback_data="mem:home")])
+    return InlineKeyboardMarkup(rows)
 
 
 async def member_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Menangani seluruh tombol interaktif anggota (mem:*)."""
     query = update.callback_query
     if not query or not query.from_user or not query.data:
         return
 
-    tg_user = query.from_user
-    action = query.data
-
-    if action == "mem:dict_public":
-        await query.answer()
-        kb = InlineKeyboardMarkup(
-            [[InlineKeyboardButton("🪪 Register Sekarang", callback_data="mem:quick_register")]]
-        )
-        await query.edit_message_text(
-            f"<b>📚 KAMUS SINGKAT {settings.circle_name}</b>\n\n"
-            "• <b>Member ID</b> — Kode identitas unik resmi anggota (contoh: <code>RTH-0001</code>).\n"
-            "• <b>VIP Card</b> — Kartu identitas digital otomatis berisi foto profil Telegram, nama, role, dan bio.\n"
-            "• <b>Clearance / Role</b> — Tingkatan jabatan dari Member hingga Co-Founder / Founder.\n"
-            "• <b>Face Claim (FC)</b> — Klaim visual karakter roleplay agar tidak dipakai ganda oleh anggota lain.\n\n"
-            "Klik tombol di bawah untuk mendaftar dan mencetak kartu lu:",
-            reply_markup=kb,
-            parse_mode="HTML",
-        )
+    if db.POOL is None:
+        await query.answer("Database belum siap.", show_alert=True)
         return
 
-    if action == "mem:quick_register":
-        if db.POOL is None:
-            await query.answer("Database tidak terhubung.", show_alert=True)
-            return
-        existing = await get_member_record(tg_user.id)
-        if existing:
-            await query.answer("Lu sudah terdaftar!")
-            return
-
-        display_name = (tg_user.full_name or tg_user.first_name)[:120]
-        async with db.POOL.acquire() as conn:
-            async with conn.transaction():
-                member_code = await generate_next_member_code(conn)
-                role_name = "Co-Founder" if is_owner(tg_user.id) else "Member"
-                user_id = await conn.fetchval(
-                    """
-                    INSERT INTO users (telegram_id, member_code, username, display_name, role_id)
-                    VALUES ($1, $2, $3, $4, (SELECT id FROM roles WHERE name = $5))
-                    RETURNING id
-                    """,
-                    tg_user.id,
-                    member_code,
-                    tg_user.username,
-                    display_name,
-                    role_name,
-                )
-                await conn.execute("INSERT INTO memberships (user_id, status) VALUES ($1, 'Active')", user_id)
-
-        await query.answer("Registrasi berhasil!")
-        new_rec = await get_member_record(tg_user.id)
-        if new_rec and query.message:
-            avatar_bytes = await fetch_avatar_bytes(context, tg_user.id)
-            card_img = generate_member_card(dict(new_rec), avatar_bytes=avatar_bytes)
-            await query.message.reply_photo(
-                photo=card_img,
-                caption=(
-                    f"<b>{settings.circle_name} • CREDENTIAL ISSUED</b>\n\n"
-                    f"• ID: <code>{member_code}</code>\n"
-                    f"• Name: <b>{html.escape(display_name)}</b>\n"
-                    f"• Role: <b>{role_name}</b>"
-                ),
-                reply_markup=build_profile_keyboard(is_staff_record(tg_user.id, dict(new_rec))),
-                parse_mode="HTML",
-            )
-        return
-
-    record = await get_member_record(tg_user.id)
+    record = await get_member_record(query.from_user.id)
     if not record:
-        await query.answer("Ketik /register terlebih dahulu.", show_alert=True)
+        await query.answer("Kamu belum terdaftar. Ketik /register terlebih dahulu.", show_alert=True)
         return
 
-    rec_dict = dict(record)
-    is_staff = is_staff_record(tg_user.id, rec_dict)
-
-    if action == "mem:cancel_input":
-        context.user_data.pop("mem_awaiting", None)
-        await query.answer("Dibatalkan.")
-        await query.edit_message_text(
-            f"<b>{settings.circle_name} • CENTRAL HUB</b>\n\nPilih menu di bawah ini:",
-            reply_markup=build_member_hub_keyboard(is_staff=is_staff),
-            parse_mode="HTML",
-        )
-        return
+    action = query.data
+    context.user_data.pop("mem_awaiting", None)
 
     if action == "mem:home":
         await query.answer()
         text = (
-            f"<b>{settings.circle_name} • CENTRAL HUB</b>\n\n"
-            f"• ID: <code>{rec_dict['member_code']}</code>\n"
-            f"• Name: <b>{html.escape(rec_dict['display_name'])}</b>\n"
-            f"• Clearance: <b>{html.escape(rec_dict['role_name'])}</b>\n\n"
+            f"<b>{settings.circle_name} • MEMBER HUB</b>\n\n"
+            f"• ID: <code>{record['member_code']}</code>\n"
+            f"• Nama: <b>{html.escape(record['display_name'])}</b>\n"
+            f"• Role: <b>{html.escape(record['role_name'] or 'Member')}</b>\n\n"
             "Pilih menu di bawah ini:"
         )
-        if query.message and query.message.photo:
-            await query.message.reply_text(
-                text,
-                reply_markup=build_member_hub_keyboard(is_staff=is_staff),
-                parse_mode="HTML",
-            )
-        else:
-            await query.edit_message_text(
-                text,
-                reply_markup=build_member_hub_keyboard(is_staff=is_staff),
-                parse_mode="HTML",
-            )
-        return
+        await smart_render(query, context, text, member_home_keyboard())
 
-    if action in ("mem:card", "mem:profile"):
-        await query.answer("Memuat VIP Card...")
-        if db.POOL is None or not query.message:
-            return
+    elif action == "mem:profile":
+        await query.answer()
         async with db.POOL.acquire() as conn:
-            warn_count = await conn.fetchval(
+            warn_cnt = await conn.fetchval(
                 "SELECT COUNT(*) FROM warnings WHERE user_id = $1 AND active = TRUE",
-                rec_dict["id"],
+                record["id"],
             )
-            char_name = await get_character_name(conn, rec_dict["id"])
+            char_name = await conn.fetchval(
+                "SELECT char_name FROM characters WHERE user_id = $1",
+                record["id"],
+            )
+            face_name = await conn.fetchval(
+                "SELECT face_name FROM faceclaims WHERE user_id = $1",
+                record["id"],
+            )
 
-        avatar_bytes = await fetch_avatar_bytes(context, tg_user.id)
-        card_img = generate_member_card(rec_dict, avatar_bytes=avatar_bytes, character_name=char_name)
-        caption = await format_profile_caption(rec_dict, int(warn_count or 0), char_name)
-        await query.message.reply_photo(
-            photo=card_img,
-            caption=caption,
-            reply_markup=build_profile_keyboard(is_staff=is_staff),
+        text = (
+            f"<b>{settings.circle_name} • IDENTITAS ANGGOTA</b>\n\n"
+            f"• Member ID: <code>{record['member_code']}</code>\n"
+            f"• Nama: <b>{html.escape(record['display_name'])}</b>\n"
+            f"• Role: <b>{html.escape(record['role_name'] or 'Member')}</b>\n"
+            f"• Status: <b>{record['membership_status'] or 'Active'}</b>\n"
+            f"• Total Pesan: <b>{record['message_count']:,}</b>\n"
+            f"• Warning: <b>{warn_cnt}/{settings.max_warnings}</b>\n"
+            f"• Karakter RP: <b>{html.escape(char_name or '-')}</b>\n"
+            f"• Face Claim: <b>{html.escape(face_name or '-')}</b>\n"
+            f"• Bio: <i>{html.escape(record['bio'] or '-')}</i>"
+        )
+        await smart_render(query, context, text, _back_to_member_kb())
+
+    elif action == "mem:card":
+        await query.answer("Mencetak VIP Card...")
+        async with db.POOL.acquire() as conn:
+            char_name = await conn.fetchval(
+                "SELECT char_name FROM characters WHERE user_id = $1",
+                record["id"],
+            )
+
+        card_buf = generate_vip_card(
+            member_code=record["member_code"],
+            display_name=record["display_name"],
+            role_name=record["role_name"] or "Member",
+            status=record["membership_status"] or "Active",
+            joined_at=record["joined_at"],
+            character_name=char_name,
+        )
+        chat_id = query.message.chat_id if query.message else query.from_user.id
+        if query.message:
+            try:
+                await query.message.delete()
+            except Exception:
+                pass
+
+        sent_photo = await context.bot.send_photo(
+            chat_id=chat_id,
+            photo=card_buf,
+            caption=(
+                f"<b>{settings.circle_name} • VIP MEMBERSHIP CARD</b>\n"
+                f"ID: <code>{record['member_code']}</code> • <b>{html.escape(record['display_name'])}</b>"
+            ),
+            reply_markup=_back_to_member_kb(),
             parse_mode="HTML",
         )
-        return
+        context.user_data["ui_panel_msg_id"] = sent_photo.message_id
+        context.user_data["ui_panel_chat_id"] = sent_photo.chat_id
 
-    if action == "mem:edit_name":
-        context.user_data["mem_awaiting"] = "name"
+    elif action == "mem:rank":
         await query.answer()
-        kb = InlineKeyboardMarkup([[InlineKeyboardButton("✖ Batal", callback_data="mem:cancel_input")]])
-        if query.message:
-            await query.message.reply_text(
-                f"<b>✏️ EDIT DISPLAY NAME ({rec_dict['member_code']})</b>\n\n"
-                "Ketik dan kirim nama baru lu sekarang (maksimal 64 karakter):",
-                reply_markup=kb,
-                parse_mode="HTML",
+        async with db.POOL.acquire() as conn:
+            my_pos = await conn.fetchval(
+                "SELECT COUNT(*) + 1 FROM users WHERE message_count > $1",
+                record["message_count"],
             )
-        return
-
-    if action == "mem:edit_bio":
-        context.user_data["mem_awaiting"] = "bio"
-        await query.answer()
-        kb = InlineKeyboardMarkup([[InlineKeyboardButton("✖ Batal", callback_data="mem:cancel_input")]])
-        if query.message:
-            await query.message.reply_text(
-                f"<b>📝 EDIT BIO ({rec_dict['member_code']})</b>\n\n"
-                "Ketik dan kirim bio baru lu sekarang (maksimal 250 karakter):",
-                reply_markup=kb,
-                parse_mode="HTML",
+            top_rows = await conn.fetch(
+                "SELECT member_code, display_name, message_count FROM users ORDER BY message_count DESC, id ASC LIMIT 5"
             )
-        return
 
-    if action == "mem:roster":
+        top_lines = [
+            f"<b>#{i}</b> <code>{r['member_code']}</code> {html.escape(r['display_name'])} ({r['message_count']:,})"
+            for i, r in enumerate(top_rows, start=1)
+        ]
+        text = (
+            f"<b>{settings.circle_name} • PERINGKAT AKTIVITAS</b>\n\n"
+            f"• Peringkat Kamu: <b>#{my_pos}</b> ({record['message_count']:,} pesan)\n\n"
+            f"<b>Top 5 Teraktif:</b>\n" + "\n".join(top_lines)
+        )
+        await smart_render(query, context, text, _back_to_member_kb())
+
+    elif action == "mem:rules":
         await query.answer()
-        if db.POOL is None or not query.message:
-            return
+        async with db.POOL.acquire() as conn:
+            rules_text = await get_dynamic_setting(conn, "circle_rules")
+
+        body = rules_text or (
+            "1. Jaga etika, kedewasaan, dan saling menghormati antar anggota.\n"
+            "2. Dilarang spam, tautan eksternal liar, atau ujaran kasar.\n"
+            "3. Hormati batas karakter (IC vs OOC) saat sesi roleplay."
+        )
+        text = f"<b>{settings.circle_name} • PERATURAN CIRCLE</b>\n\n{html.escape(body)}"
+        await smart_render(query, context, text, _back_to_member_kb())
+
+    elif action == "mem:staff":
+        await query.answer()
         async with db.POOL.acquire() as conn:
             rows = await conn.fetch(
                 """
                 SELECT u.member_code, u.display_name, r.name AS role_name
                 FROM users u
-                LEFT JOIN roles r ON u.role_id = r.id
-                LEFT JOIN memberships m ON m.user_id = u.id
-                WHERE COALESCE(m.status, 'Active') != 'Banned'
+                JOIN roles r ON u.role_id = r.id
+                WHERE r.hierarchy_level <= 5
                 ORDER BY r.hierarchy_level ASC, u.id ASC
-                LIMIT 40
                 """
             )
-        lines = [f"<b>📋 MEMBER ROSTER ({len(rows)})</b>\n"]
-        for r in rows:
-            lines.append(
-                f"• <code>{r['member_code']}</code> <b>{html.escape(r['display_name'])}</b> — {r['role_name']}"
-            )
-        kb = InlineKeyboardMarkup([[InlineKeyboardButton("🏠 Main Menu", callback_data="mem:home")]])
-        await query.message.reply_text("\n".join(lines), reply_markup=kb, parse_mode="HTML")
-        return
+        lines = [
+            f"• <b>{html.escape(r['role_name'])}</b>: <code>{r['member_code']}</code> {html.escape(r['display_name'])}"
+            for r in rows
+        ] or ["• Belum ada staff terdaftar."]
+        text = f"<b>{settings.circle_name} • JAJARAN STAFF</b>\n\n" + "\n".join(lines)
+        await smart_render(query, context, text, _back_to_member_kb())
 
-    if action == "mem:rp_char":
+    elif action == "mem:char":
         await query.answer()
-        if db.POOL is None or not query.message:
-            return
         async with db.POOL.acquire() as conn:
-            char = await conn.fetchrow("SELECT char_name, bio FROM characters WHERE user_id = $1", rec_dict["id"])
-            fc = await conn.fetchval("SELECT face_name FROM faceclaims WHERE user_id = $1", rec_dict["id"])
-        kb = InlineKeyboardMarkup(
-            [
-                [InlineKeyboardButton("📚 Panduan Roleplay", callback_data="mem:dict_2")],
-                [InlineKeyboardButton("🏠 Main Menu", callback_data="mem:home")],
-            ]
-        )
-        if not char:
-            await query.message.reply_text(
-                "<b>🎭 KARAKTER ROLEPLAY</b>\n\n"
-                "Lu belum membuat karakter RP.\n"
-                "Ketik: <code>/character Nama Karakter | Bio Singkat</code>",
-                reply_markup=kb,
-                parse_mode="HTML",
-            )
-        else:
-            await query.message.reply_text(
-                f"<b>🎭 DOSSIER KARAKTER RP</b>\n\n"
-                f"• Character: <b>{html.escape(char['char_name'])}</b>\n"
-                f"• Face Claim: <b>{html.escape(fc or 'Belum diklaim')}</b>\n"
-                f"• Bio: <i>{html.escape(char['bio'] or '-')}</i>",
-                reply_markup=kb,
-                parse_mode="HTML",
-            )
-        return
+            char = await conn.fetchrow("SELECT char_name, bio FROM characters WHERE user_id = $1", record["id"])
+            fc = await conn.fetchval("SELECT face_name FROM faceclaims WHERE user_id = $1", record["id"])
 
-    if action == "mem:rules":
-        await query.answer()
-        if db.POOL is None or not query.message:
-            return
-        async with db.POOL.acquire() as conn:
-            rules_text = await conn.fetchval("SELECT value FROM bot_settings WHERE key = 'circle_rules'")
-        kb = InlineKeyboardMarkup([[InlineKeyboardButton("🏠 Main Menu", callback_data="mem:home")]])
-        await query.message.reply_text(
-            f"<b>📜 PERATURAN RESMI {settings.circle_name}</b>\n\n"
-            f"{html.escape(rules_text or '1. Jaga etika dan saling menghormati.\n2. Dilarang spam, tautan liar, atau kata kasar.\n3. Ikuti arahan jajaran staff.')}",
-            reply_markup=kb,
-            parse_mode="HTML",
-        )
-        return
-
-    if action == "mem:dict_1":
-        await query.answer()
-        kb = InlineKeyboardMarkup(
-            [
-                [InlineKeyboardButton("Halaman 2: Roleplay & Sosial »", callback_data="mem:dict_2")],
-                [InlineKeyboardButton("🏠 Main Menu", callback_data="mem:home")],
-            ]
-        )
         text = (
-            f"<b>📚 KAMUS &amp; PANDUAN (1/2) — IDENTITAS &amp; ATURAN</b>\n\n"
-            "<b>1. Istilah Sistem:</b>\n"
-            "• <b>Member ID</b> — Kode identitas unik resmi anggota (contoh: <code>RTH-0001</code>).\n"
-            "• <b>VIP Card</b> — Kartu identitas digital otomatis berisi foto profil Telegram, nama, role, dan bio.\n"
-            "• <b>Clearance</b> — Tingkatan jabatan (Member, Moderator, Administrator, Head Admin, Co-Founder, Founder).\n"
-            "• <b>Warning</b> — Poin pelanggaran otomatis/manual. Jika mencapai batas maksimal, akun akan ditinjau atau dibatasi.\n\n"
-            "<b>2. Perintah Profil &amp; Umum:</b>\n"
-            "• <code>/start</code> — Membuka pusat tombol utama.\n"
-            "• <code>/profile</code> — Menampilkan VIP Card dan statistik pesan.\n"
-            "• <code>/card @user</code> — Mencetak VIP Card milik anggota lain.\n"
-            "• <code>/whois @user</code> — Melihat informasi lengkap anggota.\n"
-            "• <code>/report [alasan]</code> — Balas pesan pelanggar untuk melapor ke staff."
+            f"<b>{settings.circle_name} • KARAKTER ROLEPLAY</b>\n\n"
+            f"• Nama Karakter: <b>{html.escape(char['char_name'] if char else 'Belum diatur')}</b>\n"
+            f"• Face Claim: <b>{html.escape(fc or 'Belum diklaim')}</b>\n"
+            f"• Bio Karakter: <i>{html.escape(char['bio'] if char else '-')}</i>\n\n"
+            "<i>Atur via /character Nama | Bio dan /claim Nama FC</i>"
         )
-        if query.message and query.message.photo:
-            await query.message.reply_text(text, reply_markup=kb, parse_mode="HTML")
-        else:
-            await query.edit_message_text(text, reply_markup=kb, parse_mode="HTML")
-        return
+        await smart_render(query, context, text, _back_to_member_kb())
 
-    if action == "mem:dict_2":
+    elif action == "mem:edit_name":
         await query.answer()
-        kb = InlineKeyboardMarkup(
-            [
-                [InlineKeyboardButton("« Halaman 1: Identitas & Aturan", callback_data="mem:dict_1")],
-                [InlineKeyboardButton("🏠 Main Menu", callback_data="mem:home")],
-            ]
+        context.user_data["mem_awaiting"] = "edit_name"
+        cancel_kb = InlineKeyboardMarkup([[InlineKeyboardButton("✖ Batal", callback_data="mem:home")]])
+        await smart_render(
+            query,
+            context,
+            "<b>✏️ UBAH NAMA TAMPILAN</b>\n\nKetik dan kirim <b>Nama Baru</b> kamu sekarang (maksimal 64 karakter):",
+            cancel_kb,
         )
-        text = (
-            f"<b>📚 KAMUS &amp; PANDUAN (2/2) — ROLEPLAY &amp; SOSIAL</b>\n\n"
-            "<b>1. Istilah Roleplay:</b>\n"
-            "• <b>Character Sheet</b> — Identitas karakter fiksi yang lu mainkan (otomatis muncul di VIP Card).\n"
-            "• <b>Face Claim (FC)</b> — Klaim visual/wajah karakter agar tidak ada dua anggota memakai visual yang sama.\n"
-            "• <b>Scene Recorder</b> — Fitur perekam sesi RP otomatis yang hasil akhirnya bisa diunduh sebagai file teks <code>.txt</code>.\n\n"
-            "<b>2. Perintah Roleplay &amp; Interaksi:</b>\n"
-            "• <code>/character Nama | Bio</code> — Membuat atau mengubah karakter RP.\n"
-            "• <code>/claim Nama Visual</code> — Mengunci Face Claim.\n"
-            "• <code>/claims</code> — Melihat daftar seluruh Face Claim yang sudah diambil.\n"
-            "• <code>/plot [premis]</code> &amp; <code>/looking</code> — Mencari lawan main RP.\n"
-            "• <code>/startscene [Judul]</code> &amp; <code>/endscene</code> — Mulai dan ekspor rekaman sesi RP.\n"
-            "• <code>/daily</code>, <code>/truth</code>, <code>/dare</code>, <code>/confess [pesan]</code> — Fitur interaksi harian."
+
+    elif action == "mem:edit_bio":
+        await query.answer()
+        context.user_data["mem_awaiting"] = "edit_bio"
+        cancel_kb = InlineKeyboardMarkup([[InlineKeyboardButton("✖ Batal", callback_data="mem:home")]])
+        await smart_render(
+            query,
+            context,
+            "<b>📝 UBAH BIO PROFIL</b>\n\nKetik dan kirim <b>Bio Baru</b> kamu sekarang (maksimal 250 karakter):",
+            cancel_kb,
         )
-        if query.message and query.message.photo:
-            await query.message.reply_text(text, reply_markup=kb, parse_mode="HTML")
-        else:
-            await query.edit_message_text(text, reply_markup=kb, parse_mode="HTML")
-        return
 
 
-async def handle_member_interactive_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not update.message or not update.effective_user or not update.message.text:
-        return
-    if db.POOL is None:
-        return
-
+async def handle_member_interactive_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
+    """Memproses input nama/bio baru lalu me-replace panel lama tanpa menambah bubble baru."""
     mode = context.user_data.get("mem_awaiting")
-    if not mode:
-        return
+    if not mode or not update.message or not update.effective_user or not update.message.text:
+        return False
 
-    tg_user = update.effective_user
-    record = await get_member_record(tg_user.id)
+    if db.POOL is None:
+        return False
+
+    record = await get_member_record(update.effective_user.id)
     if not record:
         context.user_data.pop("mem_awaiting", None)
-        return
+        return False
 
-    val = update.message.text.strip()
-    if mode == "name":
-        if len(val) > 64:
-            await update.message.reply_text("Nama terlalu panjang (maks 64 karakter). Kirim ulang:")
-            return
+    new_val = update.message.text.strip()
+    try:
+        await update.message.delete()
+    except Exception:
+        pass
+
+    if mode == "edit_name":
+        if len(new_val) > 64:
+            await edit_tracked_panel(
+                context,
+                update.message,
+                "<b>⚠️ Terlalu Panjang</b>\n\nNama tampilan maksimal 64 karakter. Kirim ulang nama yang lebih singkat:",
+                InlineKeyboardMarkup([[InlineKeyboardButton("✖ Batal", callback_data="mem:home")]]),
+            )
+            return True
+
         async with db.POOL.acquire() as conn:
-            await conn.execute(
-                "UPDATE users SET display_name = $1, username = $2 WHERE telegram_id = $3",
-                val,
-                tg_user.username,
-                tg_user.id,
-            )
+            await conn.execute("UPDATE users SET display_name = $1 WHERE id = $2", new_val, record["id"])
+
         context.user_data.pop("mem_awaiting", None)
-        updated = await get_member_record(tg_user.id)
-        if updated:
-            avatar_bytes = await fetch_avatar_bytes(context, tg_user.id)
-            async with db.POOL.acquire() as conn:
-                char_name = await get_character_name(conn, updated["id"])
-            card_img = generate_member_card(dict(updated), avatar_bytes=avatar_bytes, character_name=char_name)
-            await update.message.reply_photo(
-                photo=card_img,
-                caption=f"Nama diperbarui menjadi <b>{html.escape(val)}</b>.",
-                reply_markup=build_profile_keyboard(is_staff_record(tg_user.id, dict(updated))),
-                parse_mode="HTML",
+        await edit_tracked_panel(
+            context,
+            update.message,
+            f"<b>✅ NAMA DIPERBARUI</b>\n\nNama tampilan kamu sekarang adalah <b>{html.escape(new_val)}</b>.",
+            _back_to_member_kb(),
+        )
+        return True
+
+    if mode == "edit_bio":
+        if len(new_val) > 250:
+            await edit_tracked_panel(
+                context,
+                update.message,
+                "<b>⚠️ Terlalu Panjang</b>\n\nBio maksimal 250 karakter. Kirim ulang bio yang lebih singkat:",
+                InlineKeyboardMarkup([[InlineKeyboardButton("✖ Batal", callback_data="mem:home")]]),
             )
-    elif mode == "bio":
-        if len(val) > 250:
-            await update.message.reply_text("Bio terlalu panjang (maks 250 karakter). Kirim ulang:")
-            return
+            return True
+
         async with db.POOL.acquire() as conn:
-            await conn.execute(
-                "UPDATE users SET bio = $1 WHERE telegram_id = $2",
-                val,
-                tg_user.id,
-            )
+            await conn.execute("UPDATE users SET bio = $1 WHERE id = $2", new_val, record["id"])
+
         context.user_data.pop("mem_awaiting", None)
-        updated = await get_member_record(tg_user.id)
-        if updated:
-            avatar_bytes = await fetch_avatar_bytes(context, tg_user.id)
-            async with db.POOL.acquire() as conn:
-                char_name = await get_character_name(conn, updated["id"])
-            card_img = generate_member_card(dict(updated), avatar_bytes=avatar_bytes, character_name=char_name)
-            await update.message.reply_photo(
-                photo=card_img,
-                caption="Bio berhasil diperbarui dan dicetak ulang pada VIP Card.",
-                reply_markup=build_profile_keyboard(is_staff_record(tg_user.id, dict(updated))),
-                parse_mode="HTML",
-            )
+        await edit_tracked_panel(
+            context,
+            update.message,
+            f"<b>✅ BIO DIPERBARUI</b>\n\n<i>{html.escape(new_val)}</i>",
+            _back_to_member_kb(),
+        )
+        return True
+
+    return False
