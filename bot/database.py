@@ -61,6 +61,7 @@ async def init_db() -> None:
             CREATE TABLE IF NOT EXISTS warnings (
                 id SERIAL PRIMARY KEY,
                 user_id INT REFERENCES users(id) ON DELETE CASCADE,
+                chat_id BIGINT,
                 issued_by BIGINT,
                 category VARCHAR(64) DEFAULT 'General',
                 level INT NOT NULL DEFAULT 1,
@@ -71,6 +72,7 @@ async def init_db() -> None:
 
             CREATE TABLE IF NOT EXISTS moderation_logs (
                 id SERIAL PRIMARY KEY,
+                chat_id BIGINT,
                 actor_id BIGINT,
                 target_id BIGINT,
                 action VARCHAR(64) NOT NULL,
@@ -80,6 +82,7 @@ async def init_db() -> None:
 
             CREATE TABLE IF NOT EXISTS reports (
                 id SERIAL PRIMARY KEY,
+                chat_id BIGINT,
                 reporter_id BIGINT NOT NULL,
                 reported_id BIGINT NOT NULL,
                 reason TEXT NOT NULL,
@@ -115,6 +118,7 @@ async def init_db() -> None:
 
             CREATE TABLE IF NOT EXISTS filter_logs (
                 id SERIAL PRIMARY KEY,
+                chat_id BIGINT,
                 user_id BIGINT,
                 word VARCHAR(128),
                 action_taken VARCHAR(64),
@@ -124,6 +128,7 @@ async def init_db() -> None:
 
             CREATE TABLE IF NOT EXISTS events (
                 id SERIAL PRIMARY KEY,
+                chat_id BIGINT,
                 title VARCHAR(128) NOT NULL,
                 description TEXT DEFAULT '-',
                 event_time TIMESTAMPTZ NOT NULL,
@@ -157,7 +162,7 @@ async def init_db() -> None:
 
             CREATE TABLE IF NOT EXISTS rp_scenes (
                 id SERIAL PRIMARY KEY,
-                chat_id BIGINT NOT NULL,
+                chat_id BIGINT NOT NULL DEFAULT 0,
                 title VARCHAR(128) NOT NULL,
                 started_by BIGINT,
                 status VARCHAR(16) NOT NULL DEFAULT 'ACTIVE',
@@ -168,6 +173,7 @@ async def init_db() -> None:
 
             CREATE TABLE IF NOT EXISTS announcements (
                 id SERIAL PRIMARY KEY,
+                chat_id BIGINT,
                 title VARCHAR(128) NOT NULL,
                 content TEXT NOT NULL,
                 created_by INT REFERENCES users(id) ON DELETE SET NULL,
@@ -176,6 +182,7 @@ async def init_db() -> None:
 
             CREATE TABLE IF NOT EXISTS notifications (
                 id SERIAL PRIMARY KEY,
+                chat_id BIGINT,
                 event_type VARCHAR(64) NOT NULL,
                 recipient_id BIGINT NOT NULL,
                 payload TEXT,
@@ -190,7 +197,7 @@ async def init_db() -> None:
             """
         )
 
-        # Migrasi menyeluruh untuk seluruh tabel versi lama
+        # Migrasi menyeluruh kolom chat_id dan kolom versi lama lainnya
         await conn.execute(
             """
             ALTER TABLE roles ADD COLUMN IF NOT EXISTS hierarchy_level INT NOT NULL DEFAULT 6;
@@ -206,6 +213,7 @@ async def init_db() -> None:
             ALTER TABLE memberships ADD COLUMN IF NOT EXISTS status VARCHAR(32) NOT NULL DEFAULT 'Active';
             ALTER TABLE memberships ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
 
+            ALTER TABLE warnings ADD COLUMN IF NOT EXISTS chat_id BIGINT;
             ALTER TABLE warnings ADD COLUMN IF NOT EXISTS issued_by BIGINT;
             ALTER TABLE warnings ADD COLUMN IF NOT EXISTS category VARCHAR(64) DEFAULT 'General';
             ALTER TABLE warnings ADD COLUMN IF NOT EXISTS level INT NOT NULL DEFAULT 1;
@@ -213,11 +221,13 @@ async def init_db() -> None:
             ALTER TABLE warnings ADD COLUMN IF NOT EXISTS active BOOLEAN NOT NULL DEFAULT TRUE;
             ALTER TABLE warnings ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
 
+            ALTER TABLE moderation_logs ADD COLUMN IF NOT EXISTS chat_id BIGINT;
             ALTER TABLE moderation_logs ADD COLUMN IF NOT EXISTS actor_id BIGINT;
             ALTER TABLE moderation_logs ADD COLUMN IF NOT EXISTS target_id BIGINT;
             ALTER TABLE moderation_logs ADD COLUMN IF NOT EXISTS details TEXT;
             ALTER TABLE moderation_logs ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
 
+            ALTER TABLE reports ADD COLUMN IF NOT EXISTS chat_id BIGINT;
             ALTER TABLE reports ADD COLUMN IF NOT EXISTS status VARCHAR(32) NOT NULL DEFAULT 'Open';
             ALTER TABLE reports ADD COLUMN IF NOT EXISTS resolved_by BIGINT;
             ALTER TABLE reports ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
@@ -230,12 +240,14 @@ async def init_db() -> None:
             ALTER TABLE forbidden_words ADD COLUMN IF NOT EXISTS added_by BIGINT;
             ALTER TABLE forbidden_words ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
 
+            ALTER TABLE filter_logs ADD COLUMN IF NOT EXISTS chat_id BIGINT;
             ALTER TABLE filter_logs ADD COLUMN IF NOT EXISTS user_id BIGINT;
             ALTER TABLE filter_logs ADD COLUMN IF NOT EXISTS word VARCHAR(128);
             ALTER TABLE filter_logs ADD COLUMN IF NOT EXISTS action_taken VARCHAR(64);
             ALTER TABLE filter_logs ADD COLUMN IF NOT EXISTS message_snippet TEXT;
             ALTER TABLE filter_logs ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
 
+            ALTER TABLE events ADD COLUMN IF NOT EXISTS chat_id BIGINT;
             ALTER TABLE events ADD COLUMN IF NOT EXISTS description TEXT DEFAULT '-';
             ALTER TABLE events ADD COLUMN IF NOT EXISTS created_by INT REFERENCES users(id) ON DELETE SET NULL;
             ALTER TABLE events ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
@@ -245,15 +257,18 @@ async def init_db() -> None:
 
             ALTER TABLE faceclaims ADD COLUMN IF NOT EXISTS claimed_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
 
+            ALTER TABLE rp_scenes ADD COLUMN IF NOT EXISTS chat_id BIGINT NOT NULL DEFAULT 0;
             ALTER TABLE rp_scenes ADD COLUMN IF NOT EXISTS started_by BIGINT;
             ALTER TABLE rp_scenes ADD COLUMN IF NOT EXISTS status VARCHAR(16) NOT NULL DEFAULT 'ACTIVE';
             ALTER TABLE rp_scenes ADD COLUMN IF NOT EXISTS transcript TEXT DEFAULT '';
             ALTER TABLE rp_scenes ADD COLUMN IF NOT EXISTS started_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
             ALTER TABLE rp_scenes ADD COLUMN IF NOT EXISTS ended_at TIMESTAMPTZ;
 
+            ALTER TABLE announcements ADD COLUMN IF NOT EXISTS chat_id BIGINT;
             ALTER TABLE announcements ADD COLUMN IF NOT EXISTS created_by INT REFERENCES users(id) ON DELETE SET NULL;
             ALTER TABLE announcements ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
 
+            ALTER TABLE notifications ADD COLUMN IF NOT EXISTS chat_id BIGINT;
             ALTER TABLE notifications ADD COLUMN IF NOT EXISTS payload TEXT;
             ALTER TABLE notifications ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
 
