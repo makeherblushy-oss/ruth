@@ -208,7 +208,7 @@ async def dispatch_dashboard_section(
 
     # 05–11. WARNINGS, EVENTS, ANNOUNCEMENTS, ANALYTICS, CONFIG, LOGS, DICTIONARY
     else:
-        await _handle_info_and_config_sections(query, conn, action)
+        await _handle_info_and_config_sections(query, context, conn, action)
 
 
 async def _handle_mod_section(query: CallbackQuery, context: ContextTypes.DEFAULT_TYPE, conn, action: str) -> None:
@@ -341,7 +341,12 @@ async def _handle_filter_section(query: CallbackQuery, conn, action: str) -> Non
     await query.edit_message_text(text, reply_markup=back_keyboard(buttons), parse_mode="HTML")
 
 
-async def _handle_info_and_config_sections(query: CallbackQuery, conn, action: str) -> None:
+async def _handle_info_and_config_sections(
+    query: CallbackQuery,
+    context: ContextTypes.DEFAULT_TYPE,
+    conn,
+    action: str,
+) -> None:
     if action == "dash:warnings":
         await query.answer()
         rows = await conn.fetch(
@@ -404,11 +409,30 @@ async def _handle_info_and_config_sections(query: CallbackQuery, conn, action: s
             parse_mode="HTML",
         )
 
+    elif action == "dash:backup_now" and query.from_user:
+        from main import build_database_backup_buffer
+
+        buf, ts_label, table_count = await build_database_backup_buffer(conn)
+        try:
+            await context.bot.send_document(
+                chat_id=query.from_user.id,
+                document=buf,
+                caption=(
+                    f"<b>{settings.circle_name} • MANUAL DATABASE BACKUP</b>\n\n"
+                    f"• Timestamp: <code>{ts_label} ({settings.timezone})</code>\n"
+                    f"• Total Tabel: <b>{table_count}</b>"
+                ),
+                parse_mode="HTML",
+            )
+            await query.answer("Backup dikirim ke PM lu!", show_alert=True)
+        except Exception:
+            await query.answer("Gagal kirim ke PM. Klik /start di PM bot dulu.", show_alert=True)
+
     elif action in ("dash:config", "dash:toggle_vgate", "dash:toggle_autodaily", "dash:toggle_autobackup"):
         toggle_map = {
             "dash:toggle_vgate": ("verification_gate", "Verification Gate"),
             "dash:toggle_autodaily": ("auto_daily", "Auto Daily Briefing"),
-            "dash:toggle_autobackup": ("auto_backup", "Auto Weekly Backup"),
+            "dash:toggle_autobackup": ("auto_backup", "Auto Weekly Backup (PM)"),
         }
         if action in toggle_map:
             cfg_key, label = toggle_map[action]
@@ -426,14 +450,15 @@ async def _handle_info_and_config_sections(query: CallbackQuery, conn, action: s
             [InlineKeyboardButton(f"Verification Gate: {vg.upper()}", callback_data="dash:toggle_vgate")],
             [
                 InlineKeyboardButton(f"Auto-Daily: {ad.upper()}", callback_data="dash:toggle_autodaily"),
-                InlineKeyboardButton(f"Auto-Backup: {ab.upper()}", callback_data="dash:toggle_autobackup"),
+                InlineKeyboardButton(f"Auto-Backup PM: {ab.upper()}", callback_data="dash:toggle_autobackup"),
             ],
+            [InlineKeyboardButton("📥 Backup Database ke PM Sekarang", callback_data="dash:backup_now")],
         ]
         await query.edit_message_text(
             f"<b>⚙️ OTOMASI &amp; PENGATURAN SISTEM</b>\n\n"
             f"• Verification Gate: <b>{vg.upper()}</b>\n"
             f"• Auto Daily Briefing (08:00): <b>{ad.upper()}</b>\n"
-            f"• Auto Weekly Backup (Minggu): <b>{ab.upper()}</b>\n"
+            f"• Auto Weekly Backup (Minggu → PM): <b>{ab.upper()}</b>\n"
             f"• Batas Hari Inaktif: <b>{inact} hari</b>\n"
             f"• Zona Waktu: <code>{settings.timezone}</code>",
             reply_markup=back_keyboard(buttons),
@@ -463,11 +488,8 @@ async def _handle_info_and_config_sections(query: CallbackQuery, conn, action: s
             "• <b>Administrator</b> — Kelola filter kata, event, announcement, ban/kick (LEVEL 4).\n"
             "• <b>Moderator</b> — Warn, mute, purge pesan, fix typo profil, &amp; report (LEVEL 5).\n"
             "• <b>Member</b> — Anggota resmi dengan VIP Card (LEVEL 6).\n\n"
-            "<b>2. Level Filter Kata Terlarang:</b>\n"
-            "• <b>Level 1 (Mild)</b> — Teguran verbal tanpa hapus pesan.\n"
-            "• <b>Level 2 (Moderate)</b> — Pesan dihapus + 1 Warning.\n"
-            "• <b>Level 3 (Severe)</b> — Pesan dihapus + Warning + Laporan ke Log.\n"
-            "• <b>Level 4 (Critical)</b> — Pesan dihapus + Warning + Mute otomatis.\n\n"
+            "<b>2. Backup Otomatis Mingguan:</b>\n"
+            "• Setiap hari Minggu pukul 00:00 WIB, bot otomatis mengekspor seluruh 12 tabel database ke file JSON dan mengirimkannya langsung ke PM akun Co-Founder (<code>OWNER_ID</code>).\n\n"
             "<b>3. Tombol &amp; Perintah Penting:</b>\n"
             "• <b>Fix Typo Profile</b> — Ubah nama/bio member yang salah ketik (atau <code>/fixprofile</code>).\n"
             "• <b>Tambah Admin / Set Role</b> — Angkat/ubah jabatan via tombol atau <code>/addadmin</code> &amp; <code>/setrole</code>.",
