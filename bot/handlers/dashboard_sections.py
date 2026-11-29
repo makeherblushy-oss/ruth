@@ -31,7 +31,7 @@ async def dispatch_dashboard_section(
         )
         recent = await conn.fetch("SELECT member_code, display_name FROM users ORDER BY id DESC LIMIT 6")
         stat_lines = [f"• {r['status']}: <b>{r['total']}</b>" for r in counts] or ["• Belum ada data"]
-        recent_lines = [f"• <code>{r['member_code']}</code> — {html.escape(r['display_name'])}" for r in recent]
+        recent_lines = [f"• <code>{r['member_code']}</code> {html.escape(r['display_name'])}" for r in recent]
         buttons = [
             [
                 InlineKeyboardButton("✏️ Fix Typo Nama Member", callback_data="dash:fix_name_prompt"),
@@ -61,7 +61,7 @@ async def dispatch_dashboard_section(
         )
         await smart_render(query, context, text, kb)
 
-    # 02. STAFF & TAMBAH ADMIN / SET ROLE (AUTO-PROMOTE KE GRUP TELEGRAM)
+    # 02. STAFF & TAMBAH ADMIN / SET ROLE
     elif action == "dash:staff":
         await query.answer()
         rows = await conn.fetch(
@@ -81,7 +81,7 @@ async def dispatch_dashboard_section(
         text = (
             f"<b>👑 JAJARAN STAFF &amp; ADMIN</b>\n\n"
             + "\n".join(staff_lines)
-            + "\n\nKlik tombol di bawah untuk menetapkan Founder, Admin, atau mengganti jabatan (otomatis sinkron ke Admin Grup Telegram):"
+            + "\n\nKlik tombol di bawah untuk mengangkat Founder, Admin, atau mengganti jabatan:"
         )
         await smart_render(query, context, text, back_keyboard(buttons))
 
@@ -217,7 +217,7 @@ async def dispatch_dashboard_section(
     elif action in ("dash:filter_center", "dash:toggle_filter", "dash:toggle_antilink", "dash:toggle_autodel") or action.startswith("dash:set_lvl:"):
         await _handle_filter_section(query, context, conn, action)
 
-    # 05–11. WARNINGS, EVENTS, ANNOUNCEMENTS, ANALYTICS, CONFIG, LOGS, DICTIONARY
+    # 05-11. WARNINGS, EVENTS, ANNOUNCEMENTS, ANALYTICS, CONFIG, LOGS, DICTIONARY
     else:
         await _handle_info_and_config_sections(query, context, conn, action)
 
@@ -347,7 +347,7 @@ async def _handle_filter_section(query: CallbackQuery, context: ContextTypes.DEF
         f"• Auto-Delete Pelanggaran: <b>{ad_state.upper()}</b>\n"
         f"• Sensitivitas Minimum: <b>Level {min_lvl}</b>\n"
         f"• Total Kata Terdaftar: <b>{total_words}</b>\n\n"
-        "<i>Tambah kata massal: /importwords | Tambah satuan: /addword</i>"
+        "<i>Tambah massal: /importwords | Tambah satuan: /addword</i>"
     )
     await smart_render(query, context, text, back_keyboard(buttons))
 
@@ -369,7 +369,7 @@ async def _handle_info_and_config_sections(
             """
         )
         lines = [
-            f"• <code>{r['member_code']}</code> {html.escape(r['display_name'])} — <b>{r['warn_cnt']}/{settings.max_warnings}</b>"
+            f"• <code>{r['member_code']}</code> {html.escape(r['display_name'])} (<b>{r['warn_cnt']}/{settings.max_warnings}</b>)"
             for r in rows
         ] or ["• Tidak ada warning aktif."]
         await smart_render(query, context, f"<b>⚠️ DAFTAR WARNING AKTIF</b>\n\n" + "\n".join(lines), back_keyboard())
@@ -383,7 +383,7 @@ async def _handle_info_and_config_sections(
             GROUP BY e.id, e.title ORDER BY e.event_time DESC LIMIT 6
             """
         )
-        lines = [f"• <b>#{r['id']}</b> {html.escape(r['title'])} — Hadir: <b>{r['hadir']}</b>" for r in rows] or ["• Belum ada event."]
+        lines = [f"• <b>#{r['id']}</b> {html.escape(r['title'])} (Hadir: <b>{r['hadir']}</b>)" for r in rows] or ["• Belum ada event."]
         text = f"<b>📅 MANAJEMEN EVENT</b>\n\n" + "\n".join(lines) + "\n\n<i>Buat: /event YYYY-MM-DD HH:MM | Judul | Deskripsi</i>"
         await smart_render(query, context, text, back_keyboard())
 
@@ -458,7 +458,7 @@ async def _handle_info_and_config_sections(
             f"<b>⚙️ OTOMASI &amp; PENGATURAN SISTEM</b>\n\n"
             f"• Verification Gate: <b>{vg.upper()}</b>\n"
             f"• Auto Daily Briefing (08:00): <b>{ad.upper()}</b>\n"
-            f"• Auto Weekly Backup (Minggu → PM): <b>{ab.upper()}</b>\n"
+            f"• Auto Weekly Backup (Minggu ke PM): <b>{ab.upper()}</b>\n"
             f"• Batas Hari Inaktif: <b>{inact} hari</b>\n"
             f"• Zona Waktu: <code>{settings.timezone}</code>"
         )
@@ -468,7 +468,7 @@ async def _handle_info_and_config_sections(
         await query.answer()
         rows = await conn.fetch("SELECT action, details, created_at FROM moderation_logs ORDER BY created_at DESC LIMIT 8")
         lines = [
-            f"• [{r['created_at'].strftime('%d/%m %H:%M')}] <b>{r['action']}</b>\n  <i>{html.escape((r['details'] or '-')[:70])}</i>"
+            f"• [{r['created_at'].strftime('%d/%m %H:%M')}] <b>{r['action']}</b>\n  <i>{html.escape((r['details'] or '')[:70])}</i>"
             for r in rows
         ] or ["• Belum ada log aktivitas."]
         await smart_render(query, context, f"<b>📜 LOG AUDIT SISTEM</b>\n\n" + "\n".join(lines), back_keyboard())
@@ -476,13 +476,30 @@ async def _handle_info_and_config_sections(
     elif action == "dash:dictionary":
         await query.answer()
         text = (
-            f"<b>📚 KAMUS &amp; PANDUAN ADMIN {settings.circle_name}</b>\n\n"
-            "<b>1. Hierarki Jabatan &amp; Auto-Promote Grup:</b>\n"
-            "• <b>Founder &amp; Co-Founder</b> — Otomatis dipromosikan menjadi Admin Penuh di grup Telegram (termasuk izin tambah admin).\n"
-            "• <b>Head Administrator &amp; Administrator</b> — Otomatis mendapat izin Admin kelola pesan, blokir, &amp; pin di grup.\n"
-            "• <b>Moderator</b> — Otomatis mendapat izin hapus pesan, mute/restrict, &amp; pin di grup.\n"
-            "• <b>Member</b> — Status Admin bawaan grup dicabut otomatis.\n\n"
-            "<b>2. Backup Otomatis Mingguan:</b>\n"
-            "• Setiap hari Minggu pukul 00:00 WIB, file JSON seluruh database dikirim otomatis ke PM Co-Founder (<code>OWNER_ID</code>)."
+            f"<b>📚 PANDUAN SINGKAT ADMIN {settings.circle_name}</b>\n\n"
+            "<b>1. Tingkatan Jabatan</b>\n"
+            "• <b>Founder &amp; Co-Founder</b>\n"
+            "  Pemegang kendali penuh bot sekaligus otomatis menjadi Admin penuh di grup Telegram.\n"
+            "• <b>Head Administrator</b>\n"
+            "  Bisa mengangkat staff, mengubah peraturan, mengirim broadcast DM, dan mengunduh backup data.\n"
+            "• <b>Administrator</b>\n"
+            "  Bisa mengatur welcome/bye, filter kata kasar, membuat event, pengumuman grup, serta ban/kick anggota.\n"
+            "• <b>Moderator</b>\n"
+            "  Bisa memberi warning, mute sementara, menghapus pesan spam, dan memperbaiki typo nama/bio anggota.\n"
+            "• <b>Member</b>\n"
+            "  Anggota biasa yang sudah terdaftar dan memiliki VIP Card.\n\n"
+            "<b>2. Perintah Penting yang Sering Dipakai</b>\n"
+            "• <code>/setrole @user Founder</code>\n"
+            "  Mengubah jabatan anggota di bot sekaligus menjadikannya Admin di grup.\n"
+            "• <code>/setwelcome</code> &amp; <code>/setbye</code>\n"
+            "  Atur pesan sambutan/perpisahan. Bisa reply Stiker, GIF, atau Foto agar ikut terkirim otomatis.\n"
+            "• <code>/setrules</code>\n"
+            "  Reply pesan teks peraturan panjang untuk menyimpannya ke command <code>/rules</code>.\n"
+            "• <code>/announcement Judul | Isi</code>\n"
+            "  Mengirim pengumuman resmi ke grup utama.\n"
+            "• <code>/importwords kata1, kata2</code>\n"
+            "  Memasukkan daftar kata terlarang sekaligus.\n\n"
+            "<b>3. Cadangan Data Otomatis</b>\n"
+            "• Setiap hari Minggu pukul 00:00 WIB, bot otomatis mengirim file backup seluruh data ke PM pemilik bot."
         )
         await smart_render(query, context, text, back_keyboard())
