@@ -1,10 +1,11 @@
 import html
+import inspect
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import ContextTypes
 from bot import database as db
 from bot.config import settings
 from bot.handlers.dashboard import get_dynamic_setting
-from bot.utils.card_generator import generate_vip_card
+from bot.utils.card_generator import generate_member_card
 from bot.utils.permissions import get_member_record
 from bot.utils.ui_helper import edit_tracked_panel, smart_render
 
@@ -36,6 +37,32 @@ def _back_to_member_kb(extra: list[list[InlineKeyboardButton]] | None = None) ->
     rows = list(extra) if extra else []
     rows.append([InlineKeyboardButton("⬅ Kembali ke Menu", callback_data="mem:home")])
     return InlineKeyboardMarkup(rows)
+
+
+def _build_card_safely(record, char_name: str | None):
+    """Memanggil generate_member_card dengan mencocokkan parameter yang diterima."""
+    candidate_kwargs = {
+        "member_code": record["member_code"],
+        "display_name": record["display_name"],
+        "role_name": record["role_name"] or "Member",
+        "status": record["membership_status"] or "Active",
+        "joined_at": record["joined_at"],
+        "character_name": char_name,
+        "char_name": char_name,
+        "bio": record.get("bio") or "-",
+        "message_count": record.get("message_count") or 0,
+    }
+    sig = inspect.signature(generate_member_card)
+    accepts_var_kw = any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+    )
+    if accepts_var_kw:
+        return generate_member_card(**candidate_kwargs)
+
+    filtered_kwargs = {
+        k: v for k, v in candidate_kwargs.items() if k in sig.parameters
+    }
+    return generate_member_card(**filtered_kwargs)
 
 
 async def member_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -104,14 +131,7 @@ async def member_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                 record["id"],
             )
 
-        card_buf = generate_vip_card(
-            member_code=record["member_code"],
-            display_name=record["display_name"],
-            role_name=record["role_name"] or "Member",
-            status=record["membership_status"] or "Active",
-            joined_at=record["joined_at"],
-            character_name=char_name,
-        )
+        card_buf = _build_card_safely(record, char_name)
         chat_id = query.message.chat_id if query.message else query.from_user.id
         if query.message:
             try:
