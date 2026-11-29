@@ -5,170 +5,153 @@ from telegram import Update
 from telegram.ext import ContextTypes
 from bot import database as db
 from bot.config import settings
-from bot.utils.permissions import (
-    log_moderation_action,
-    require_member,
-    require_role,
-)
-
-
-def _tz() -> ZoneInfo:
-    return ZoneInfo(settings.timezone)
+from bot.handlers.dashboard import get_dynamic_setting, set_dynamic_setting
+from bot.utils.permissions import log_moderation_action, require_member, require_role
 
 
 @require_member
 async def rules_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Menampilkan peraturan circle dari tabel bot_settings (bisa diubah admin via /setrules)."""
     if not update.message or db.POOL is None:
         return
 
     async with db.POOL.acquire() as conn:
-        custom_rules = await conn.fetchval("SELECT value FROM bot_settings WHERE key = 'circle_rules'")
+        rules_text = await get_dynamic_setting(conn, "circle_rules")
 
-    rules_body = custom_rules or (
-        "1. Hormati sesama anggota dan hierarki kepengurusan.\n"
-        "2. Dilarang melakukan pelecehan verbal, doxxing, atau ancaman kekerasan.\n"
-        "3. Dilarang spam, flood, atau menyebarkan tautan tanpa otoritas.\n"
-        "4. Jaga kerahasiaan diskusi internal circle.\n"
-        "5. Patuhi instruksi Moderator dan Administrator."
+    body = rules_text or (
+        "1. Jaga etika, kedewasaan, dan saling menghormati antar anggota.\n"
+        "2. Dilarang mengirim spam, tautan eksternal liar, atau ujaran kasar.\n"
+        "3. Hormati batas karakter (IC vs OOC) saat sesi roleplay berlangsung.\n"
+        "4. Ikuti seluruh arahan dan keputusan jajaran Staff."
     )
-
     await update.message.reply_text(
-        f"<b>[{settings.circle_name} — CODE OF CONDUCT]</b>\n"
-        f"━━━━━━━━━━━━━━━━━━━━\n"
-        f"{html.escape(rules_body)}",
+        f"<b>{settings.circle_name} • CIRCLE RULES</b>\n\n{html.escape(body)}",
         parse_mode="HTML",
     )
 
 
-@require_role("Administrator")
+@require_role("Head Administrator")
 async def setrules_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.message or not update.effective_user or db.POOL is None:
         return
 
     new_rules = " ".join(context.args).strip()
     if not new_rules:
-        await update.message.reply_text("Format: <code>/setrules [Teks Peraturan Baru]</code>", parse_mode="HTML")
+        await update.message.reply_text(
+            "Format: <code>/setrules [Teks Peraturan Baru]</code>",
+            parse_mode="HTML",
+        )
         return
 
     async with db.POOL.acquire() as conn:
-        await conn.execute(
-            """
-            INSERT INTO bot_settings (key, value, updated_at)
-            VALUES ('circle_rules', $1, NOW())
-            ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()
-            """,
-            new_rules,
-        )
+        await set_dynamic_setting(conn, "circle_rules", new_rules)
 
-    await log_moderation_action(context, update.effective_user, "UPDATE_RULES")
-    await update.message.reply_text("Peraturan circle berhasil diperbarui.")
+    await log_moderation_action(context, update.effective_user, "RULES_UPDATED")
+    await update.message.reply_text("Peraturan resmi circle berhasil diperbarui.")
 
 
 @require_role("Administrator")
 async def announcement_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Format: /announcement Judul | Isi pengumuman"""
     if not update.message or not update.effective_user or db.POOL is None:
         return
 
     raw = " ".join(context.args).strip()
     if "|" not in raw:
         await update.message.reply_text(
-            "Format: <code>/announcement Judul Pengumuman | Isi lengkap pengumuman</code>",
+            "Format: <code>/announcement Judul Pengumuman | Isi Pengumuman</code>",
             parse_mode="HTML",
         )
         return
 
-    title, content = [part.strip() for part in raw.split("|", 1)]
-    if not title or not content:
+    title, body = [p.strip() for p in raw.split("|", 1)]
+    if not title or not body:
         await update.message.reply_text("Judul dan isi pengumuman tidak boleh kosong.")
         return
 
     async with db.POOL.acquire() as conn:
         ann_id = await conn.fetchval(
             """
-            INSERT INTO announcements (title, content, created_by)
+            INSERT INTO announcements (title, body, created_by)
             VALUES ($1, $2, $3)
             RETURNING id
             """,
             title,
-            content,
+            body,
             update.effective_user.id,
         )
-        await conn.execute(
-            """
-            INSERT INTO notifications (event_type, recipient_id, payload)
-            VALUES ('ANNOUNCEMENT', $1, $2)
-            """,
-            settings.main_group_id,
-            f"#{ann_id} {title}",
-        )
 
-    formatted = (
-        f"<b>[{settings.circle_name} — OFFICIAL ANNOUNCEMENT #{ann_id}]</b>\n"
-        f"━━━━━━━━━━━━━━━━━━━━\n"
+    text = (
+        f"<b>{settings.circle_name} • OFFICIAL ANNOUNCEMENT #{ann_id}</b>\n\n"
         f"<b>{html.escape(title.upper())}</b>\n\n"
-        f"{html.escape(content)}"
+        f"{html.escape(body)}"
     )
+    try:
+        sent = await context.bot.send_message(
+            chat_id=settings.main_group_id,
+            text=text,
+            parse_mode="HTML",
+        )
+        await context.bot.pin_chat_message(
+            chat_id=settings.main_group_id,
+            message_id=sent.message_id,
+            disable_notification=False,
+        )
+    except Exception as exc:
+        await update.message.reply_text(f"Gagal mengirim ke grup utama: {html.escape(str(exc))}", parse_mode="HTML")
+        return
 
-    await context.bot.send_message(chat_id=settings.main_group_id, text=formatted, parse_mode="HTML")
-    await log_moderation_action(context, update.effective_user, "ANNOUNCEMENT", details=f"#{ann_id}: {title}")
-
-    if update.effective_chat and update.effective_chat.id != settings.main_group_id:
-        await update.message.reply_text(f"Pengumuman <b>#{ann_id}</b> berhasil dipublikasikan ke grup utama.", parse_mode="HTML")
+    await log_moderation_action(context, update.effective_user, f"ANNOUNCEMENT #{ann_id}", details=title)
+    await update.message.reply_text(f"Pengumuman <b>#{ann_id}</b> berhasil diterbitkan dan di-pin.", parse_mode="HTML")
 
 
 @require_role("Head Administrator")
 async def broadcast_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Mengirim pesan ke seluruh anggota aktif melalui private chat bot."""
     if not update.message or not update.effective_user or db.POOL is None:
         return
 
-    message_body = " ".join(context.args).strip()
-    if not message_body:
-        await update.message.reply_text("Format: <code>/broadcast [Pesan informasi ke seluruh anggota]</code>", parse_mode="HTML")
+    msg_body = " ".join(context.args).strip()
+    if not msg_body:
+        await update.message.reply_text("Format: <code>/broadcast [Isi Pesan DM Massal]</code>", parse_mode="HTML")
         return
 
     async with db.POOL.acquire() as conn:
-        members = await conn.fetch(
+        rows = await conn.fetch(
             """
             SELECT u.telegram_id
             FROM users u
-            JOIN memberships m ON m.user_id = u.id
-            WHERE m.status = 'Active'
+            LEFT JOIN memberships m ON m.user_id = u.id
+            WHERE COALESCE(m.status, 'Active') = 'Active'
             """
         )
 
     sent_ok = 0
-    sent_fail = 0
-    payload = (
-        f"<b>[{settings.circle_name} — DIRECT TRANSMISSION]</b>\n"
-        f"━━━━━━━━━━━━━━━━━━━━\n"
-        f"{html.escape(message_body)}"
-    )
-
-    for row in members:
+    for r in rows:
         try:
-            await context.bot.send_message(chat_id=row["telegram_id"], text=payload, parse_mode="HTML")
+            await context.bot.send_message(
+                chat_id=r["telegram_id"],
+                text=(
+                    f"<b>{settings.circle_name} • DIRECT DISPATCH</b>\n\n"
+                    f"{html.escape(msg_body)}"
+                ),
+                parse_mode="HTML",
+            )
             sent_ok += 1
         except Exception:
-            sent_fail += 1
+            continue
 
     await log_moderation_action(
         context,
         update.effective_user,
-        "BROADCAST",
-        details=f"Terkirim: {sent_ok} | Gagal: {sent_fail}",
+        "DM_BROADCAST",
+        details=f"Terkirim ke {sent_ok}/{len(rows)} member.",
     )
     await update.message.reply_text(
-        f"Broadcast selesai.\nTerkirim: <b>{sent_ok}</b> | Gagal (belum start bot): <b>{sent_fail}</b>",
+        f"Broadcast selesai. Berhasil dikirim ke <b>{sent_ok}/{len(rows)}</b> anggota aktif.",
         parse_mode="HTML",
     )
 
 
-@require_role("Moderator")
+@require_role("Administrator")
 async def event_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Format: /event YYYY-MM-DD HH:MM | Judul Event | Deskripsi"""
     if not update.message or not update.effective_user or db.POOL is None:
         return
 
@@ -176,21 +159,22 @@ async def event_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     parts = [p.strip() for p in raw.split("|")]
     if len(parts) < 2:
         await update.message.reply_text(
-            "Format: <code>/event YYYY-MM-DD HH:MM | Judul Event | Deskripsi</code>\n"
-            "Contoh: <code>/event 2026-12-05 21:00 | Night Briefing | Evaluasi mingguan</code>",
+            "Format: <code>/event YYYY-MM-DD HH:MM | Judul Agenda | Deskripsi Opsional</code>\n"
+            "Contoh: <code>/event 2026-12-05 20:30 | Midnight Gala | Dresscode hitam</code>",
             parse_mode="HTML",
         )
         return
 
-    dt_str, title = parts[0], parts[1]
-    desc = parts[2] if len(parts) >= 3 else "-"
-
+    tz = ZoneInfo(settings.timezone)
     try:
-        naive_dt = datetime.strptime(dt_str, "%Y-%m-%d %H:%M")
-        event_dt = naive_dt.replace(tzinfo=_tz())
+        naive_dt = datetime.strptime(parts[0], "%Y-%m-%d %H:%M")
+        event_dt = naive_dt.replace(tzinfo=tz)
     except ValueError:
-        await update.message.reply_text("Format waktu tidak valid. Gunakan <code>YYYY-MM-DD HH:MM</code>.", parse_mode="HTML")
+        await update.message.reply_text("Format tanggal salah. Gunakan <code>YYYY-MM-DD HH:MM</code>.", parse_mode="HTML")
         return
+
+    title = parts[1][:120]
+    desc = parts[2] if len(parts) >= 3 else "-"
 
     async with db.POOL.acquire() as conn:
         ev_id = await conn.fetchval(
@@ -205,13 +189,12 @@ async def event_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             update.effective_user.id,
         )
 
-    await log_moderation_action(context, update.effective_user, "EVENT_CREATED", details=f"#{ev_id} {title}")
     await update.message.reply_text(
-        f"<b>[{settings.circle_name} — EVENT SCHEDULED #{ev_id}]</b>\n"
+        f"<b>{settings.circle_name} • EVENT SCHEDULED #{ev_id}</b>\n\n"
         f"• Agenda: <b>{html.escape(title)}</b>\n"
         f"• Waktu: <code>{event_dt.strftime('%d %b %Y %H:%M')} ({settings.timezone})</code>\n"
         f"• Detail: {html.escape(desc)}\n\n"
-        f"Anggota dapat absen dengan mengetik <code>/attendance {ev_id}</code>",
+        f"Konfirmasi kehadiran: <code>/attendance {ev_id}</code>",
         parse_mode="HTML",
     )
 
@@ -221,28 +204,30 @@ async def events_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     if not update.message or db.POOL is None:
         return
 
+    tz = ZoneInfo(settings.timezone)
     async with db.POOL.acquire() as conn:
         rows = await conn.fetch(
             """
-            SELECT id, title, description, event_time
-            FROM events
-            WHERE event_time >= NOW() - INTERVAL '6 hours'
-            ORDER BY event_time ASC
+            SELECT e.id, e.title, e.event_time, COUNT(a.id) AS hadir
+            FROM events e
+            LEFT JOIN attendance a ON a.event_id = e.id
+            WHERE e.event_time >= NOW() - INTERVAL '12 hours'
+            GROUP BY e.id, e.title, e.event_time
+            ORDER BY e.event_time ASC
             LIMIT 10
             """
         )
 
     if not rows:
-        await update.message.reply_text("Tidak ada agenda kegiatan mendatang.")
+        await update.message.reply_text("Belum ada jadwal event mendatang.")
         return
 
-    lines = [f"<b>[{settings.circle_name} — UPCOMING EVENTS]</b>\n"]
+    lines = [f"<b>{settings.circle_name} • UPCOMING EVENTS</b>\n"]
     for r in rows:
-        local_dt = r["event_time"].astimezone(_tz()).strftime("%d %b %Y %H:%M")
+        t_str = r["event_time"].astimezone(tz).strftime("%d %b %H:%M")
         lines.append(
-            f"<b>#{r['id']} — {html.escape(r['title'])}</b>\n"
-            f"   Waktu: <code>{local_dt}</code>\n"
-            f"   Absen: <code>/attendance {r['id']}</code>"
+            f"• <b>#{r['id']} {html.escape(r['title'])}</b>\n"
+            f"  Waktu: <code>{t_str}</code> • Hadir: <b>{r['hadir']}</b> (<code>/attendance {r['id']}</code>)"
         )
 
     await update.message.reply_text("\n".join(lines), parse_mode="HTML")
@@ -254,35 +239,30 @@ async def attendance_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         return
 
     if not context.args or not context.args[0].isdigit():
-        await update.message.reply_text("Format: <code>/attendance [Event ID]</code>", parse_mode="HTML")
+        await update.message.reply_text("Format: <code>/attendance [ID Event]</code>", parse_mode="HTML")
         return
 
-    event_id = int(context.args[0])
+    ev_id = int(context.args[0])
     member = context.user_data["member"]
 
     async with db.POOL.acquire() as conn:
-        ev = await conn.fetchrow("SELECT id, title FROM events WHERE id = $1", event_id)
-        if not ev:
-            await update.message.reply_text("Event ID tidak ditemukan.")
+        ev_title = await conn.fetchval("SELECT title FROM events WHERE id = $1", ev_id)
+        if not ev_title:
+            await update.message.reply_text(f"Event <b>#{ev_id}</b> tidak ditemukan.", parse_mode="HTML")
             return
 
         await conn.execute(
             """
-            INSERT INTO attendance (event_id, user_id, status)
-            VALUES ($1, $2, 'Present')
-            ON CONFLICT (event_id, user_id) DO UPDATE SET status = 'Present', checked_in_at = NOW()
+            INSERT INTO attendance (event_id, user_id)
+            VALUES ($1, $2)
+            ON CONFLICT (event_id, user_id) DO NOTHING
             """,
-            event_id,
+            ev_id,
             member["id"],
-        )
-        total_present = await conn.fetchval(
-            "SELECT COUNT(*) FROM attendance WHERE event_id = $1 AND status = 'Present'",
-            event_id,
         )
 
     await update.message.reply_text(
-        f"Kehadiran tercatat untuk <code>{member['member_code']}</code> pada agenda "
-        f"<b>#{ev['id']} {html.escape(ev['title'])}</b> (Total hadir: {total_present}).",
+        f"Kehadiran <code>{member['member_code']}</code> tercatat untuk agenda <b>#{ev_id} {html.escape(ev_title)}</b>.",
         parse_mode="HTML",
     )
 
@@ -293,26 +273,30 @@ async def inactive_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         return
 
     async with db.POOL.acquire() as conn:
+        days_limit = int(await get_dynamic_setting(conn, "inactive_days_limit") or "14")
         rows = await conn.fetch(
             """
-            SELECT u.member_code, u.display_name, u.message_count, COALESCE(m.status, 'Active') AS status
+            SELECT u.member_code, u.display_name, u.message_count, u.last_active
             FROM users u
             LEFT JOIN memberships m ON m.user_id = u.id
-            WHERE u.message_count = 0 OR m.status IN ('Inactive', 'On Leave')
-            ORDER BY u.id ASC
-            LIMIT 40
-            """
+            WHERE COALESCE(m.status, 'Active') != 'Banned'
+              AND (u.last_active IS NULL OR u.last_active <= NOW() - ($1 || ' days')::INTERVAL)
+            ORDER BY u.last_active ASC NULLS FIRST
+            LIMIT 25
+            """,
+            str(days_limit),
         )
 
     if not rows:
-        await update.message.reply_text("Seluruh anggota tercatat aktif.")
+        await update.message.reply_text(f"Seluruh anggota aktif dalam {days_limit} hari terakhir.")
         return
 
-    lines = [f"<b>[{settings.circle_name} — INACTIVE / LOW-ACTIVITY ROSTER]</b>\n"]
+    lines = [f"<b>{settings.circle_name} • INACTIVE AUDIT (&gt;= {days_limit} Hari)</b>\n"]
     for r in rows:
+        last_str = r["last_active"].strftime("%d/%m") if r["last_active"] else "Belum pernah"
         lines.append(
-            f"• <code>{r['member_code']}</code> — <b>{html.escape(r['display_name'])}</b> "
-            f"[{r['status']} | {r['message_count']} msg]"
+            f"• <code>{r['member_code']}</code> {html.escape(r['display_name'])} — "
+            f"Terakhir: {last_str} ({r['message_count']} msg)"
         )
 
     await update.message.reply_text("\n".join(lines), parse_mode="HTML")
@@ -323,30 +307,20 @@ async def activity_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     if not update.message or db.POOL is None:
         return
 
+    member = context.user_data["member"]
     async with db.POOL.acquire() as conn:
-        total_members = await conn.fetchval("SELECT COUNT(*) FROM users")
-        active_members = await conn.fetchval("SELECT COUNT(*) FROM memberships WHERE status = 'Active'")
-        total_msgs = await conn.fetchval("SELECT COALESCE(SUM(message_count), 0) FROM users")
-        top_rows = await conn.fetch(
-            """
-            SELECT member_code, display_name, message_count
-            FROM users
-            ORDER BY message_count DESC
-            LIMIT 5
-            """
+        rank_pos = await conn.fetchval(
+            "SELECT COUNT(*) + 1 FROM users WHERE message_count > $1",
+            member["message_count"],
         )
 
-    lines = [
-        f"<b>[{settings.circle_name} — ACTIVITY ANALYTICS]</b>",
-        f"• Total Registered: <b>{total_members}</b>",
-        f"• Active Status: <b>{active_members}</b>",
-        f"• Total Messages Logged: <b>{total_msgs:,}</b>\n",
-        "<b>Top 5 Contributors:</b>",
-    ]
-    for idx, r in enumerate(top_rows, start=1):
-        lines.append(f"{idx}. <code>{r['member_code']}</code> {html.escape(r['display_name'])} — {r['message_count']} pesan")
-
-    await update.message.reply_text("\n".join(lines), parse_mode="HTML")
+    await update.message.reply_text(
+        f"<b>{settings.circle_name} • ACTIVITY METRIC</b>\n\n"
+        f"• Member ID: <code>{member['member_code']}</code>\n"
+        f"• Total Pesan: <b>{member['message_count']:,}</b>\n"
+        f"• Peringkat Keaktifan: <b>#{rank_pos}</b>",
+        parse_mode="HTML",
+    )
 
 
 @require_member
@@ -366,15 +340,15 @@ async def staff_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         )
 
     if not rows:
-        await update.message.reply_text("Daftar pengurus belum tersedia.")
+        await update.message.reply_text("Belum ada daftar staff terdaftar.")
         return
 
-    lines = [f"<b>[{settings.circle_name} — COMMAND HIERARCHY]</b>\n"]
+    lines = [f"<b>{settings.circle_name} • EXECUTIVE STAFF</b>\n"]
     for r in rows:
         uname = f" (@{r['username']})" if r["username"] else ""
         lines.append(
-            f"• <b>{html.escape(r['role_name'])}</b>: "
-            f"<code>{r['member_code']}</code> {html.escape(r['display_name'])}{uname}"
+            f"• <b>{html.escape(r['role_name'])}</b>: <code>{r['member_code']}</code> "
+            f"{html.escape(r['display_name'])}{uname}"
         )
 
     await update.message.reply_text("\n".join(lines), parse_mode="HTML")
@@ -387,55 +361,48 @@ async def suggest_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
     suggestion = " ".join(context.args).strip()
     if not suggestion:
-        await update.message.reply_text("Format: <code>/suggest [Saran untuk pengembangan circle]</code>", parse_mode="HTML")
+        await update.message.reply_text("Format: <code>/suggest [Ide atau Saran untuk Circle]</code>", parse_mode="HTML")
         return
 
     member = context.user_data["member"]
-    await context.bot.send_message(
-        chat_id=settings.log_group_id,
-        text=(
-            f"<b>[{settings.circle_name} — MEMBER SUGGESTION]</b>\n"
-            f"Dari: <code>{member['member_code']}</code> ({update.effective_user.mention_html()})\n"
-            f"Saran: {html.escape(suggestion)}"
-        ),
-        parse_mode="HTML",
-    )
-    await update.message.reply_text("Saran lu telah diteruskan ke jajaran pengurus.")
+    try:
+        await context.bot.send_message(
+            chat_id=settings.log_group_id,
+            text=(
+                f"<b>{settings.circle_name} • MEMBER SUGGESTION</b>\n\n"
+                f"• Dari: <code>{member['member_code']}</code> ({html.escape(member['display_name'])})\n"
+                f"• Saran: {html.escape(suggestion)}"
+            ),
+            parse_mode="HTML",
+        )
+    except Exception:
+        pass
+
+    await update.message.reply_text("Saran lu sudah diteruskan ke jajaran Staff.")
 
 
 @require_member
 async def complaint_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Mengirim keluhan secara privat ke LOG_GROUP_ID dan menghapus pesan asli jika dikirim di grup."""
     if not update.message or not update.effective_user:
         return
 
-    complaint_text = " ".join(context.args).strip()
-    if not complaint_text:
-        await update.message.reply_text("Format: <code>/complaint [Keluhan privat untuk admin]</code>", parse_mode="HTML")
+    complaint = " ".join(context.args).strip()
+    if not complaint:
+        await update.message.reply_text("Format: <code>/complaint [Keluhan atau Kendala]</code>", parse_mode="HTML")
         return
 
-    # Hapus pesan di grup agar privasi pelapor tetap terjaga
-    if update.effective_chat and update.effective_chat.type != "private":
-        try:
-            await update.message.delete()
-        except Exception:
-            pass
-
     member = context.user_data["member"]
-    await context.bot.send_message(
-        chat_id=settings.log_group_id,
-        text=(
-            f"<b>[{settings.circle_name} — PRIVATE COMPLAINT]</b>\n"
-            f"Pengirim: <code>{member['member_code']}</code> (<code>{update.effective_user.id}</code>)\n"
-            f"Isi Keluhan:\n{html.escape(complaint_text)}"
-        ),
-        parse_mode="HTML",
-    )
-
     try:
         await context.bot.send_message(
-            chat_id=update.effective_user.id,
-            text=f"[{settings.circle_name}] Keluhan privat lu telah diterima oleh tim administrator.",
+            chat_id=settings.log_group_id,
+            text=(
+                f"<b>{settings.circle_name} • MEMBER COMPLAINT</b>\n\n"
+                f"• Dari: <code>{member['member_code']}</code> ({html.escape(member['display_name'])})\n"
+                f"• Keluhan: {html.escape(complaint)}"
+            ),
+            parse_mode="HTML",
         )
     except Exception:
         pass
+
+    await update.message.reply_text("Keluhan lu telah dicatat dan diteruskan ke Staff.")
