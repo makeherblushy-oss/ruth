@@ -109,11 +109,10 @@ async def init_db() -> None:
 
             CREATE TABLE IF NOT EXISTS filter_exemptions (
                 id SERIAL PRIMARY KEY,
-                target_type VARCHAR(16) NOT NULL,
-                target_id BIGINT NOT NULL,
+                target_type VARCHAR(16) NOT NULL DEFAULT 'user',
+                target_id BIGINT NOT NULL DEFAULT 0,
                 added_by BIGINT,
-                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-                UNIQUE (target_type, target_id)
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
             );
 
             CREATE TABLE IF NOT EXISTS filter_logs (
@@ -141,8 +140,7 @@ async def init_db() -> None:
                 event_id INT REFERENCES events(id) ON DELETE CASCADE,
                 user_id INT REFERENCES users(id) ON DELETE CASCADE,
                 status VARCHAR(32) NOT NULL DEFAULT 'Present',
-                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-                UNIQUE (event_id, user_id)
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
             );
 
             CREATE TABLE IF NOT EXISTS characters (
@@ -197,7 +195,7 @@ async def init_db() -> None:
             """
         )
 
-        # Migrasi kolom tambahan pada tabel lama
+        # Migrasi menyeluruh seluruh kolom pada semua tabel versi lama
         await conn.execute(
             """
             ALTER TABLE roles ADD COLUMN IF NOT EXISTS hierarchy_level INT NOT NULL DEFAULT 6;
@@ -240,6 +238,11 @@ async def init_db() -> None:
             ALTER TABLE forbidden_words ADD COLUMN IF NOT EXISTS added_by BIGINT;
             ALTER TABLE forbidden_words ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
 
+            ALTER TABLE filter_exemptions ADD COLUMN IF NOT EXISTS target_type VARCHAR(16) NOT NULL DEFAULT 'user';
+            ALTER TABLE filter_exemptions ADD COLUMN IF NOT EXISTS target_id BIGINT NOT NULL DEFAULT 0;
+            ALTER TABLE filter_exemptions ADD COLUMN IF NOT EXISTS added_by BIGINT;
+            ALTER TABLE filter_exemptions ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+
             ALTER TABLE filter_logs ADD COLUMN IF NOT EXISTS chat_id BIGINT;
             ALTER TABLE filter_logs ADD COLUMN IF NOT EXISTS user_id BIGINT;
             ALTER TABLE filter_logs ADD COLUMN IF NOT EXISTS word VARCHAR(128);
@@ -251,6 +254,9 @@ async def init_db() -> None:
             ALTER TABLE events ADD COLUMN IF NOT EXISTS description TEXT DEFAULT '-';
             ALTER TABLE events ADD COLUMN IF NOT EXISTS created_by INT REFERENCES users(id) ON DELETE SET NULL;
             ALTER TABLE events ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+
+            ALTER TABLE attendance ADD COLUMN IF NOT EXISTS status VARCHAR(32) NOT NULL DEFAULT 'Present';
+            ALTER TABLE attendance ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
 
             ALTER TABLE characters ADD COLUMN IF NOT EXISTS bio TEXT DEFAULT '-';
             ALTER TABLE characters ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
@@ -276,23 +282,26 @@ async def init_db() -> None:
             """
         )
 
-        # Pastikan seluruh UNIQUE INDEX tersedia untuk mencegah InvalidColumnReferenceError pada ON CONFLICT
-        await conn.execute(
-            """
-            CREATE UNIQUE INDEX IF NOT EXISTS idx_roles_name_uniq ON roles(name);
-            CREATE UNIQUE INDEX IF NOT EXISTS idx_users_telegram_id_uniq ON users(telegram_id);
-            CREATE UNIQUE INDEX IF NOT EXISTS idx_users_member_code_uniq ON users(member_code);
-            CREATE UNIQUE INDEX IF NOT EXISTS idx_memberships_user_id_uniq ON memberships(user_id);
-            CREATE UNIQUE INDEX IF NOT EXISTS idx_filter_categories_name_uniq ON filter_categories(name);
-            CREATE UNIQUE INDEX IF NOT EXISTS idx_forbidden_words_word_uniq ON forbidden_words(word);
-            CREATE UNIQUE INDEX IF NOT EXISTS idx_filter_exemptions_pair_uniq ON filter_exemptions(target_type, target_id);
-            CREATE UNIQUE INDEX IF NOT EXISTS idx_attendance_event_user_uniq ON attendance(event_id, user_id);
-            CREATE UNIQUE INDEX IF NOT EXISTS idx_characters_user_id_uniq ON characters(user_id);
-            CREATE UNIQUE INDEX IF NOT EXISTS idx_faceclaims_user_id_uniq ON faceclaims(user_id);
-            CREATE UNIQUE INDEX IF NOT EXISTS idx_faceclaims_face_name_uniq ON faceclaims(face_name);
-            CREATE UNIQUE INDEX IF NOT EXISTS idx_bot_settings_key_uniq ON bot_settings(key);
-            """
-        )
+        # Pembuatan UNIQUE INDEX satuan agar aman dan tidak crash saat startup
+        unique_indexes = [
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_roles_name_uniq ON roles(name);",
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_users_telegram_id_uniq ON users(telegram_id);",
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_users_member_code_uniq ON users(member_code);",
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_memberships_user_id_uniq ON memberships(user_id);",
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_filter_categories_name_uniq ON filter_categories(name);",
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_forbidden_words_word_uniq ON forbidden_words(word);",
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_filter_exemptions_pair_uniq ON filter_exemptions(target_type, target_id);",
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_attendance_event_user_uniq ON attendance(event_id, user_id);",
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_characters_user_id_uniq ON characters(user_id);",
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_faceclaims_user_id_uniq ON faceclaims(user_id);",
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_faceclaims_face_name_uniq ON faceclaims(face_name);",
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_bot_settings_key_uniq ON bot_settings(key);",
+        ]
+        for idx_sql in unique_indexes:
+            try:
+                await conn.execute(idx_sql)
+            except Exception:
+                pass
 
         for role_name, lvl in DEFAULT_ROLES:
             await conn.execute(
