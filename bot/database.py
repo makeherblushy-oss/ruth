@@ -190,13 +190,74 @@ async def init_db() -> None:
             """
         )
 
-        # Migrasi otomatis kolom tambahan untuk tabel lama
+        # Migrasi menyeluruh untuk seluruh tabel versi lama
         await conn.execute(
             """
+            ALTER TABLE roles ADD COLUMN IF NOT EXISTS hierarchy_level INT NOT NULL DEFAULT 6;
+
+            ALTER TABLE users ADD COLUMN IF NOT EXISTS username VARCHAR(64);
+            ALTER TABLE users ADD COLUMN IF NOT EXISTS member_code VARCHAR(32);
             ALTER TABLE users ADD COLUMN IF NOT EXISTS bio TEXT DEFAULT '-';
+            ALTER TABLE users ADD COLUMN IF NOT EXISTS role_id INT REFERENCES roles(id);
             ALTER TABLE users ADD COLUMN IF NOT EXISTS message_count INT NOT NULL DEFAULT 0;
             ALTER TABLE users ADD COLUMN IF NOT EXISTS joined_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
             ALTER TABLE users ADD COLUMN IF NOT EXISTS last_active TIMESTAMPTZ NOT NULL DEFAULT NOW();
+
+            ALTER TABLE memberships ADD COLUMN IF NOT EXISTS status VARCHAR(32) NOT NULL DEFAULT 'Active';
+            ALTER TABLE memberships ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+
+            ALTER TABLE warnings ADD COLUMN IF NOT EXISTS issued_by BIGINT;
+            ALTER TABLE warnings ADD COLUMN IF NOT EXISTS category VARCHAR(64) DEFAULT 'General';
+            ALTER TABLE warnings ADD COLUMN IF NOT EXISTS level INT NOT NULL DEFAULT 1;
+            ALTER TABLE warnings ADD COLUMN IF NOT EXISTS reason TEXT;
+            ALTER TABLE warnings ADD COLUMN IF NOT EXISTS active BOOLEAN NOT NULL DEFAULT TRUE;
+            ALTER TABLE warnings ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+
+            ALTER TABLE moderation_logs ADD COLUMN IF NOT EXISTS actor_id BIGINT;
+            ALTER TABLE moderation_logs ADD COLUMN IF NOT EXISTS target_id BIGINT;
+            ALTER TABLE moderation_logs ADD COLUMN IF NOT EXISTS details TEXT;
+            ALTER TABLE moderation_logs ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+
+            ALTER TABLE reports ADD COLUMN IF NOT EXISTS status VARCHAR(32) NOT NULL DEFAULT 'Open';
+            ALTER TABLE reports ADD COLUMN IF NOT EXISTS resolved_by BIGINT;
+            ALTER TABLE reports ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+
+            ALTER TABLE filter_categories ADD COLUMN IF NOT EXISTS level INT NOT NULL DEFAULT 2;
+            ALTER TABLE filter_categories ADD COLUMN IF NOT EXISTS description TEXT;
+
+            ALTER TABLE forbidden_words ADD COLUMN IF NOT EXISTS category_id INT REFERENCES filter_categories(id) ON DELETE SET NULL;
+            ALTER TABLE forbidden_words ADD COLUMN IF NOT EXISTS level INT NOT NULL DEFAULT 2;
+            ALTER TABLE forbidden_words ADD COLUMN IF NOT EXISTS added_by BIGINT;
+            ALTER TABLE forbidden_words ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+
+            ALTER TABLE filter_logs ADD COLUMN IF NOT EXISTS user_id BIGINT;
+            ALTER TABLE filter_logs ADD COLUMN IF NOT EXISTS word VARCHAR(128);
+            ALTER TABLE filter_logs ADD COLUMN IF NOT EXISTS action_taken VARCHAR(64);
+            ALTER TABLE filter_logs ADD COLUMN IF NOT EXISTS message_snippet TEXT;
+            ALTER TABLE filter_logs ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+
+            ALTER TABLE events ADD COLUMN IF NOT EXISTS description TEXT DEFAULT '-';
+            ALTER TABLE events ADD COLUMN IF NOT EXISTS created_by INT REFERENCES users(id) ON DELETE SET NULL;
+            ALTER TABLE events ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+
+            ALTER TABLE characters ADD COLUMN IF NOT EXISTS bio TEXT DEFAULT '-';
+            ALTER TABLE characters ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+
+            ALTER TABLE faceclaims ADD COLUMN IF NOT EXISTS claimed_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+
+            ALTER TABLE rp_scenes ADD COLUMN IF NOT EXISTS started_by BIGINT;
+            ALTER TABLE rp_scenes ADD COLUMN IF NOT EXISTS status VARCHAR(16) NOT NULL DEFAULT 'ACTIVE';
+            ALTER TABLE rp_scenes ADD COLUMN IF NOT EXISTS transcript TEXT DEFAULT '';
+            ALTER TABLE rp_scenes ADD COLUMN IF NOT EXISTS started_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+            ALTER TABLE rp_scenes ADD COLUMN IF NOT EXISTS ended_at TIMESTAMPTZ;
+
+            ALTER TABLE announcements ADD COLUMN IF NOT EXISTS created_by INT REFERENCES users(id) ON DELETE SET NULL;
+            ALTER TABLE announcements ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+
+            ALTER TABLE notifications ADD COLUMN IF NOT EXISTS payload TEXT;
+            ALTER TABLE notifications ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+
+            ALTER TABLE bot_settings ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
             """
         )
 
