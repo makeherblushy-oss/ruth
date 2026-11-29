@@ -4,6 +4,7 @@ from telegram import CallbackQuery, ChatPermissions, InlineKeyboardButton, Inlin
 from telegram.ext import ContextTypes
 from bot.config import settings
 from bot.handlers.dashboard import back_keyboard, get_dynamic_setting, set_dynamic_setting
+from bot.utils.group_sync import sync_telegram_group_admin
 from bot.utils.permissions import ROLE_LEVELS, get_member_record, is_owner, log_moderation_action
 from bot.utils.ui_helper import smart_render
 
@@ -60,7 +61,7 @@ async def dispatch_dashboard_section(
         )
         await smart_render(query, context, text, kb)
 
-    # 02. STAFF & TAMBAH ADMIN / SET ROLE
+    # 02. STAFF & TAMBAH ADMIN / SET ROLE (AUTO-PROMOTE KE GRUP TELEGRAM)
     elif action == "dash:staff":
         await query.answer()
         rows = await conn.fetch(
@@ -80,7 +81,7 @@ async def dispatch_dashboard_section(
         text = (
             f"<b>👑 JAJARAN STAFF &amp; ADMIN</b>\n\n"
             + "\n".join(staff_lines)
-            + "\n\nKlik tombol di bawah untuk menetapkan Founder, Admin, atau mengganti jabatan:"
+            + "\n\nKlik tombol di bawah untuk menetapkan Founder, Admin, atau mengganti jabatan (otomatis sinkron ke Admin Grup Telegram):"
         )
         await smart_render(query, context, text, back_keyboard(buttons))
 
@@ -190,18 +191,21 @@ async def dispatch_dashboard_section(
             new_role,
             target_db_id,
         )
+        _, sync_note = await sync_telegram_group_admin(context, target_row["telegram_id"], new_role)
+
         await log_moderation_action(
             context,
             actor,
             "ROLE_UPDATED_VIA_BUTTON",
             target_tg_id=target_row["telegram_id"],
-            details=f"{target_row['member_code']} -> {new_role}",
+            details=f"{target_row['member_code']} -> {new_role} | {sync_note}",
         )
         await query.answer(f"Jabatan diubah menjadi {new_role}!")
         text = (
             f"<b>✅ JABATAN BERHASIL DIPERBARUI</b>\n\n"
             f"• Anggota: <code>{target_row['member_code']}</code> (<b>{html.escape(target_row['display_name'])}</b>)\n"
-            f"• Jabatan Baru: <b>{html.escape(new_role)}</b>"
+            f"• Jabatan Bot: <b>{html.escape(new_role)}</b>\n"
+            f"• Status Grup: <i>{html.escape(sync_note)}</i>"
         )
         await smart_render(query, context, text, back_keyboard())
 
@@ -473,16 +477,12 @@ async def _handle_info_and_config_sections(
         await query.answer()
         text = (
             f"<b>📚 KAMUS &amp; PANDUAN ADMIN {settings.circle_name}</b>\n\n"
-            "<b>1. Hierarki Jabatan (Role):</b>\n"
-            "• <b>Founder &amp; Co-Founder</b> — Pemegang kendali tertinggi &amp; pemilik bot (LEVEL 1–2).\n"
-            "• <b>Head Administrator</b> — Kelola staff, backup database, &amp; aturan (LEVEL 3).\n"
-            "• <b>Administrator</b> — Kelola filter kata, event, announcement, ban/kick (LEVEL 4).\n"
-            "• <b>Moderator</b> — Warn, mute, purge pesan, fix typo profil, &amp; report (LEVEL 5).\n"
-            "• <b>Member</b> — Anggota resmi dengan VIP Card (LEVEL 6).\n\n"
+            "<b>1. Hierarki Jabatan &amp; Auto-Promote Grup:</b>\n"
+            "• <b>Founder &amp; Co-Founder</b> — Otomatis dipromosikan menjadi Admin Penuh di grup Telegram (termasuk izin tambah admin).\n"
+            "• <b>Head Administrator &amp; Administrator</b> — Otomatis mendapat izin Admin kelola pesan, blokir, &amp; pin di grup.\n"
+            "• <b>Moderator</b> — Otomatis mendapat izin hapus pesan, mute/restrict, &amp; pin di grup.\n"
+            "• <b>Member</b> — Status Admin bawaan grup dicabut otomatis.\n\n"
             "<b>2. Backup Otomatis Mingguan:</b>\n"
-            "• Setiap hari Minggu pukul 00:00 WIB, bot otomatis mengekspor seluruh 12 tabel database ke file JSON dan mengirimkannya langsung ke PM akun Co-Founder (<code>OWNER_ID</code>).\n\n"
-            "<b>3. Tombol &amp; Perintah Penting:</b>\n"
-            "• <b>Fix Typo Profile</b> — Ubah nama/bio member yang salah ketik (atau <code>/fixprofile</code>).\n"
-            "• <b>Tambah Admin / Set Role</b> — Tetapkan Founder, Admin, atau ubah jabatan via tombol atau <code>/setrole</code>."
+            "• Setiap hari Minggu pukul 00:00 WIB, file JSON seluruh database dikirim otomatis ke PM Co-Founder (<code>OWNER_ID</code>)."
         )
         await smart_render(query, context, text, back_keyboard())
