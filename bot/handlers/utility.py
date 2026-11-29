@@ -7,6 +7,7 @@ from telegram.ext import ContextTypes
 from bot import database as db
 from bot.config import settings
 from bot.handlers.dashboard import DYNAMIC_CONFIG_DEFAULTS, set_dynamic_setting
+from bot.utils.group_sync import sync_telegram_group_admin
 from bot.utils.permissions import (
     ROLE_LEVELS,
     is_owner,
@@ -117,7 +118,6 @@ async def time_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 @require_role("Head Administrator")
 async def backup_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Mengirim file snapshot JSON database langsung ke PM peminta agar aman."""
     from main import build_database_backup_buffer
 
     if not update.message or not update.effective_user or db.POOL is None:
@@ -237,7 +237,7 @@ async def addadmin_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     if not target:
         await update.message.reply_text(
             f"Format: <code>/addadmin [user/ID/{settings.member_id_prefix}-0002] [Role Opsional]</code>\n"
-            f"Contoh: <code>/addadmin @username</code> atau <code>/addadmin {settings.member_id_prefix}-0002 Head Administrator</code>",
+            f"Contoh: <code>/addadmin @username Founder</code>",
             parse_mode="HTML",
         )
         return
@@ -270,17 +270,20 @@ async def addadmin_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             target["id"],
         )
 
+    _, sync_note = await sync_telegram_group_admin(context, target["telegram_id"], matched_role)
+
     await log_moderation_action(
         context,
         actor,
         "ADMIN_ADDED",
         target_tg_id=target["telegram_id"],
-        details=f"{target['member_code']} diangkat menjadi {matched_role}",
+        details=f"{target['member_code']} -> {matched_role} | {sync_note}",
     )
     await update.message.reply_text(
         f"<b>✅ ADMIN DITAMBAHKAN</b>\n\n"
         f"• Anggota: <code>{target['member_code']}</code> (<b>{html.escape(target['display_name'])}</b>)\n"
-        f"• Jabatan Baru: <b>{matched_role}</b>",
+        f"• Jabatan Bot: <b>{matched_role}</b>\n"
+        f"• Status Grup: <i>{html.escape(sync_note)}</i>",
         parse_mode="HTML",
     )
 
@@ -331,16 +334,20 @@ async def setrole_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             target["id"],
         )
 
+    _, sync_note = await sync_telegram_group_admin(context, target["telegram_id"], matched_role)
+
     await log_moderation_action(
         context,
         actor,
         "ROLE_UPDATED",
         target_tg_id=target["telegram_id"],
-        details=f"{target['member_code']} diubah menjadi {matched_role}",
+        details=f"{target['member_code']} -> {matched_role} | {sync_note}",
     )
     await update.message.reply_text(
-        f"Jabatan <code>{target['member_code']}</code> (<b>{html.escape(target['display_name'])}</b>) "
-        f"diperbarui menjadi <b>{matched_role}</b>.",
+        f"<b>✅ JABATAN DIPERBARUI</b>\n\n"
+        f"• Anggota: <code>{target['member_code']}</code> (<b>{html.escape(target['display_name'])}</b>)\n"
+        f"• Jabatan Bot: <b>{matched_role}</b>\n"
+        f"• Status Grup: <i>{html.escape(sync_note)}</i>",
         parse_mode="HTML",
     )
 
@@ -356,10 +363,7 @@ async def fixprofile_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     if not target or len(rem_args) < 2 or rem_args[0].lower() not in ("name", "bio"):
         await update.message.reply_text(
             f"<b>Format Perbaiki Typo Profil:</b>\n"
-            f"<code>/fixprofile [{settings.member_id_prefix}-0002] [name|bio] [Isi Baru]</code>\n\n"
-            f"Contoh:\n"
-            f"• <code>/fixprofile {settings.member_id_prefix}-0002 name Damian Vance</code>\n"
-            f"• <code>/fixprofile @username bio Anggota divisi intelijen</code>",
+            f"<code>/fixprofile [{settings.member_id_prefix}-0002] [name|bio] [Isi Baru]</code>",
             parse_mode="HTML",
         )
         return
