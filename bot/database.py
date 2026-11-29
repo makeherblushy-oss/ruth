@@ -197,7 +197,7 @@ async def init_db() -> None:
             """
         )
 
-        # Migrasi menyeluruh kolom chat_id dan kolom versi lama lainnya
+        # Migrasi kolom tambahan pada tabel lama
         await conn.execute(
             """
             ALTER TABLE roles ADD COLUMN IF NOT EXISTS hierarchy_level INT NOT NULL DEFAULT 6;
@@ -273,6 +273,24 @@ async def init_db() -> None:
             ALTER TABLE notifications ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
 
             ALTER TABLE bot_settings ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+            """
+        )
+
+        # Pastikan seluruh UNIQUE INDEX tersedia untuk mencegah InvalidColumnReferenceError pada ON CONFLICT
+        await conn.execute(
+            """
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_roles_name_uniq ON roles(name);
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_users_telegram_id_uniq ON users(telegram_id);
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_users_member_code_uniq ON users(member_code);
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_memberships_user_id_uniq ON memberships(user_id);
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_filter_categories_name_uniq ON filter_categories(name);
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_forbidden_words_word_uniq ON forbidden_words(word);
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_filter_exemptions_pair_uniq ON filter_exemptions(target_type, target_id);
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_attendance_event_user_uniq ON attendance(event_id, user_id);
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_characters_user_id_uniq ON characters(user_id);
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_faceclaims_user_id_uniq ON faceclaims(user_id);
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_faceclaims_face_name_uniq ON faceclaims(face_name);
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_bot_settings_key_uniq ON bot_settings(key);
             """
         )
 
