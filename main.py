@@ -388,7 +388,7 @@ async def ping_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 async def on_startup(application) -> None:
-    await init_db()
+    await db.init_db()
     tz = ZoneInfo(settings.timezone)
 
     if application.job_queue is not None:
