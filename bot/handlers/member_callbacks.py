@@ -1,5 +1,4 @@
 import html
-import inspect
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import ContextTypes
 from bot import database as db
@@ -8,6 +7,20 @@ from bot.handlers.dashboard import get_dynamic_setting
 from bot.utils.card_generator import generate_member_card
 from bot.utils.permissions import get_member_record
 from bot.utils.ui_helper import edit_tracked_panel, smart_render
+
+
+async def fetch_telegram_avatar_bytes(context: ContextTypes.DEFAULT_TYPE, telegram_id: int) -> bytes | None:
+    """Mengunduh foto profil terbaru pengguna dari Telegram API."""
+    try:
+        photos = await context.bot.get_user_profile_photos(user_id=telegram_id, limit=1)
+        if not photos or not photos.photos:
+            return None
+        best_photo = photos.photos[0][-1]
+        tg_file = await context.bot.get_file(best_photo.file_id)
+        data = await tg_file.download_as_bytearray()
+        return bytes(data)
+    except Exception:
+        return None
 
 
 def member_home_keyboard() -> InlineKeyboardMarkup:
@@ -37,40 +50,6 @@ def _back_to_member_kb(extra: list[list[InlineKeyboardButton]] | None = None) ->
     rows = list(extra) if extra else []
     rows.append([InlineKeyboardButton("⬅ Kembali ke Menu", callback_data="mem:home")])
     return InlineKeyboardMarkup(rows)
-
-
-def _build_card_safely(rec: dict, char_name: str | None):
-    """Memanggil generate_member_card dengan parameter member yang lengkap."""
-    status_val = rec.get("membership_status") or rec.get("status") or "Active"
-    member_payload = {
-        **rec,
-        "member_code": rec.get("member_code") or f"{settings.member_id_prefix}-0001",
-        "display_name": rec.get("display_name") or "Member",
-        "role_name": rec.get("role_name") or "Member",
-        "status": status_val,
-        "membership_status": status_val,
-        "bio": rec.get("bio") or "-",
-        "message_count": rec.get("message_count") or 0,
-        "char_name": char_name,
-        "character_name": char_name,
-    }
-    candidate_kwargs = {
-        "member": member_payload,
-        "member_data": member_payload,
-        "record": member_payload,
-        "member_code": member_payload["member_code"],
-        "display_name": member_payload["display_name"],
-        "role_name": member_payload["role_name"],
-        "status": status_val,
-        "joined_at": rec.get("joined_at"),
-        "character_name": char_name,
-        "char_name": char_name,
-        "bio": member_payload["bio"],
-        "message_count": member_payload["message_count"],
-    }
-    sig = inspect.signature(generate_member_card)
-    filtered = {k: v for k, v in candidate_kwargs.items() if k in sig.parameters}
-    return generate_member_card(**filtered)
 
 
 async def member_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -142,7 +121,10 @@ async def member_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                 rec["id"],
             )
 
-        card_buf = _build_card_safely(rec, char_name)
+        rec["char_name"] = char_name
+        avatar_bytes = await fetch_telegram_avatar_bytes(context, rec["telegram_id"])
+        card_buf = generate_member_card(member=rec, avatar_bytes=avatar_bytes)
+
         chat_id = query.message.chat_id if query.message else query.from_user.id
         if query.message:
             try:
