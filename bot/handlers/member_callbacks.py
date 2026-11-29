@@ -39,18 +39,19 @@ def _back_to_member_kb(extra: list[list[InlineKeyboardButton]] | None = None) ->
     return InlineKeyboardMarkup(rows)
 
 
-def _build_card_safely(record, char_name: str | None):
-    """Memanggil generate_member_card dengan mencocokkan parameter yang diterima."""
+def _build_card_safely(rec: dict, char_name: str | None):
+    """Memanggil generate_member_card secara aman tanpa KeyError atau mismatch argumen."""
+    status_val = rec.get("membership_status") or rec.get("status") or "Active"
     candidate_kwargs = {
-        "member_code": record["member_code"],
-        "display_name": record["display_name"],
-        "role_name": record["role_name"] or "Member",
-        "status": record["membership_status"] or "Active",
-        "joined_at": record["joined_at"],
+        "member_code": rec.get("member_code") or f"{settings.member_id_prefix}-0001",
+        "display_name": rec.get("display_name") or "Member",
+        "role_name": rec.get("role_name") or "Member",
+        "status": status_val,
+        "joined_at": rec.get("joined_at"),
         "character_name": char_name,
         "char_name": char_name,
-        "bio": record.get("bio") or "-",
-        "message_count": record.get("message_count") or 0,
+        "bio": rec.get("bio") or "-",
+        "message_count": rec.get("message_count") or 0,
     }
     sig = inspect.signature(generate_member_card)
     accepts_var_kw = any(
@@ -74,11 +75,12 @@ async def member_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         await query.answer("Database belum siap.", show_alert=True)
         return
 
-    record = await get_member_record(query.from_user.id)
-    if not record:
+    raw_record = await get_member_record(query.from_user.id)
+    if not raw_record:
         await query.answer("Kamu belum terdaftar. Ketik /register terlebih dahulu.", show_alert=True)
         return
 
+    rec = dict(raw_record)
     action = query.data
     context.user_data.pop("mem_awaiting", None)
 
@@ -86,9 +88,9 @@ async def member_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         await query.answer()
         text = (
             f"<b>{settings.circle_name} • MEMBER HUB</b>\n\n"
-            f"• ID: <code>{record['member_code']}</code>\n"
-            f"• Nama: <b>{html.escape(record['display_name'])}</b>\n"
-            f"• Role: <b>{html.escape(record['role_name'] or 'Member')}</b>\n\n"
+            f"• ID: <code>{rec.get('member_code')}</code>\n"
+            f"• Nama: <b>{html.escape(rec.get('display_name') or 'Member')}</b>\n"
+            f"• Role: <b>{html.escape(rec.get('role_name') or 'Member')}</b>\n\n"
             "Pilih menu di bawah ini:"
         )
         await smart_render(query, context, text, member_home_keyboard())
@@ -98,28 +100,30 @@ async def member_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         async with db.POOL.acquire() as conn:
             warn_cnt = await conn.fetchval(
                 "SELECT COUNT(*) FROM warnings WHERE user_id = $1 AND active = TRUE",
-                record["id"],
+                rec["id"],
             )
             char_name = await conn.fetchval(
                 "SELECT char_name FROM characters WHERE user_id = $1",
-                record["id"],
+                rec["id"],
             )
             face_name = await conn.fetchval(
                 "SELECT face_name FROM faceclaims WHERE user_id = $1",
-                record["id"],
+                rec["id"],
             )
 
+        status_val = rec.get("membership_status") or rec.get("status") or "Active"
+        msg_cnt = rec.get("message_count") or 0
         text = (
             f"<b>{settings.circle_name} • IDENTITAS ANGGOTA</b>\n\n"
-            f"• Member ID: <code>{record['member_code']}</code>\n"
-            f"• Nama: <b>{html.escape(record['display_name'])}</b>\n"
-            f"• Role: <b>{html.escape(record['role_name'] or 'Member')}</b>\n"
-            f"• Status: <b>{record['membership_status'] or 'Active'}</b>\n"
-            f"• Total Pesan: <b>{record['message_count']:,}</b>\n"
+            f"• Member ID: <code>{rec.get('member_code')}</code>\n"
+            f"• Nama: <b>{html.escape(rec.get('display_name') or 'Member')}</b>\n"
+            f"• Role: <b>{html.escape(rec.get('role_name') or 'Member')}</b>\n"
+            f"• Status: <b>{html.escape(status_val)}</b>\n"
+            f"• Total Pesan: <b>{msg_cnt:,}</b>\n"
             f"• Warning: <b>{warn_cnt}/{settings.max_warnings}</b>\n"
             f"• Karakter RP: <b>{html.escape(char_name or '-')}</b>\n"
             f"• Face Claim: <b>{html.escape(face_name or '-')}</b>\n"
-            f"• Bio: <i>{html.escape(record['bio'] or '-')}</i>"
+            f"• Bio: <i>{html.escape(rec.get('bio') or '-')}</i>"
         )
         await smart_render(query, context, text, _back_to_member_kb())
 
@@ -128,10 +132,10 @@ async def member_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         async with db.POOL.acquire() as conn:
             char_name = await conn.fetchval(
                 "SELECT char_name FROM characters WHERE user_id = $1",
-                record["id"],
+                rec["id"],
             )
 
-        card_buf = _build_card_safely(record, char_name)
+        card_buf = _build_card_safely(rec, char_name)
         chat_id = query.message.chat_id if query.message else query.from_user.id
         if query.message:
             try:
@@ -144,7 +148,7 @@ async def member_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             photo=card_buf,
             caption=(
                 f"<b>{settings.circle_name} • VIP MEMBERSHIP CARD</b>\n"
-                f"ID: <code>{record['member_code']}</code> • <b>{html.escape(record['display_name'])}</b>"
+                f"ID: <code>{rec.get('member_code')}</code> • <b>{html.escape(rec.get('display_name') or 'Member')}</b>"
             ),
             reply_markup=_back_to_member_kb(),
             parse_mode="HTML",
@@ -154,10 +158,11 @@ async def member_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
     elif action == "mem:rank":
         await query.answer()
+        msg_cnt = rec.get("message_count") or 0
         async with db.POOL.acquire() as conn:
             my_pos = await conn.fetchval(
                 "SELECT COUNT(*) + 1 FROM users WHERE message_count > $1",
-                record["message_count"],
+                msg_cnt,
             )
             top_rows = await conn.fetch(
                 "SELECT member_code, display_name, message_count FROM users ORDER BY message_count DESC, id ASC LIMIT 5"
@@ -169,7 +174,7 @@ async def member_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         ]
         text = (
             f"<b>{settings.circle_name} • PERINGKAT AKTIVITAS</b>\n\n"
-            f"• Peringkat Kamu: <b>#{my_pos}</b> ({record['message_count']:,} pesan)\n\n"
+            f"• Peringkat Kamu: <b>#{my_pos}</b> ({msg_cnt:,} pesan)\n\n"
             f"<b>Top 5 Teraktif:</b>\n" + "\n".join(top_lines)
         )
         await smart_render(query, context, text, _back_to_member_kb())
@@ -209,8 +214,8 @@ async def member_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     elif action == "mem:char":
         await query.answer()
         async with db.POOL.acquire() as conn:
-            char = await conn.fetchrow("SELECT char_name, bio FROM characters WHERE user_id = $1", record["id"])
-            fc = await conn.fetchval("SELECT face_name FROM faceclaims WHERE user_id = $1", record["id"])
+            char = await conn.fetchrow("SELECT char_name, bio FROM characters WHERE user_id = $1", rec["id"])
+            fc = await conn.fetchval("SELECT face_name FROM faceclaims WHERE user_id = $1", rec["id"])
 
         text = (
             f"<b>{settings.circle_name} • KARAKTER ROLEPLAY</b>\n\n"
@@ -253,11 +258,12 @@ async def handle_member_interactive_input(update: Update, context: ContextTypes.
     if db.POOL is None:
         return False
 
-    record = await get_member_record(update.effective_user.id)
-    if not record:
+    raw_record = await get_member_record(update.effective_user.id)
+    if not raw_record:
         context.user_data.pop("mem_awaiting", None)
         return False
 
+    rec = dict(raw_record)
     new_val = update.message.text.strip()
     try:
         await update.message.delete()
@@ -275,7 +281,7 @@ async def handle_member_interactive_input(update: Update, context: ContextTypes.
             return True
 
         async with db.POOL.acquire() as conn:
-            await conn.execute("UPDATE users SET display_name = $1 WHERE id = $2", new_val, record["id"])
+            await conn.execute("UPDATE users SET display_name = $1 WHERE id = $2", new_val, rec["id"])
 
         context.user_data.pop("mem_awaiting", None)
         await edit_tracked_panel(
@@ -297,7 +303,7 @@ async def handle_member_interactive_input(update: Update, context: ContextTypes.
             return True
 
         async with db.POOL.acquire() as conn:
-            await conn.execute("UPDATE users SET bio = $1 WHERE id = $2", new_val, record["id"])
+            await conn.execute("UPDATE users SET bio = $1 WHERE id = $2", new_val, rec["id"])
 
         context.user_data.pop("mem_awaiting", None)
         await edit_tracked_panel(
