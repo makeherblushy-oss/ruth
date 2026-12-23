@@ -44,57 +44,76 @@ def music_url(value):
     except ValueError:return None
 
 async def gate(bot,uid):
-    """Resolve channel IDs and require live membership, even for owner."""
+    """Check each membership independently and keep both configured join links visible."""
     if db.POOL is None:return None,"Database belum siap. Coba lagi nanti.",[]
     rec=await get_member_record(uid)
     if not rec or rec["status"]!="Active":
         return None,"Member belum aktif. Selesaikan verifikasi grup atau cek /check.",[]
-    primary=channel_id(settings.main_channel_id);unsent=channel_id(settings.menfess_channel_id)
-    if not primary or not unsent:
+    refs=(settings.main_group_id,channel_id(settings.main_channel_id),channel_id(settings.menfess_channel_id))
+    if not refs[1] or not refs[2]:
         return None,"Unsent belum dibuka. Staff masih menyiapkan channel.",[]
-    try:
-        groups=[]
-        for label,ref in zip(("Grup utama","Channel utama","Channel Unsent"),(settings.main_group_id,primary,unsent)):
-            try:
-                groups.append(await bot.get_chat(ref))
-            except (BadRequest,Forbidden):
-                log.warning("Unsent cannot access %s; check configured ID and bot admin rights",label)
-                return None,f"{label} belum bisa dibuka oleh bot. Staff perlu cek ID dan akses admin.",[]
-        if len({g.id for g in groups})!=3 or groups[0].type not in ("group","supergroup") or any(g.type!="channel" for g in groups[1:]):
-            return None,"Konfigurasi channel Unsent belum valid. Hubungi staff.",[]
-        me=await bot.get_me()
-        for i,g in enumerate(groups):
-            rights=await bot.get_chat_member(g.id,me.id)
-            if rights.status not in ("administrator","creator") or (i==2 and rights.status!="creator" and not rights.can_post_messages):
-                return None,"Bot belum punya akses admin pada grup/channel. Hubungi staff.",[]
-        missing=[];links=[]
-        for label,g,invite in zip(("Grup utama","Channel utama","Channel Unsent"),groups,
-                                  (settings.main_group_url,settings.main_channel_url,settings.menfess_channel_url)):
-            try:
-                member=await bot.get_chat_member(g.id,uid)
-                eligible=member.status in ("member","administrator","creator")
-            except Exception:
-                eligible=False
-            if not eligible:
-                missing.append(label)
-                url=join_url(invite) or (f"https://t.me/{g.username}" if getattr(g,"username",None) else None)
-                if url:links.append([B("Join "+label,url=url)])
-        if missing:
-            return None,"Lengkapi akses terlebih dahulu:\n"+"\n".join("• "+x for x in missing),links
-        return groups[2],None,[]
-    except Exception:
-        log.warning("Unsent membership verification unavailable")
-        return None,"Keanggotaan belum bisa diverifikasi. Coba cek ulang nanti.",[]
+    labels=("Grup utama","Channel utama","Channel Unsent")
+    invites=(settings.main_group_url,settings.main_channel_url,settings.menfess_channel_url)
+    try:me=await bot.get_me()
+    except Exception:me=None
+    groups=[];states=[];urls=[]
+    for i,(label,ref,invite) in enumerate(zip(labels,refs,invites)):
+        g=None;state="Belum bisa dicek"
+        url=join_url(invite) or (f"https://t.me/{ref[1:]}" if isinstance(ref,str) and ref.startswith("@") else None)
+        try:
+            g=await bot.get_chat(ref)
+            if getattr(g,"username",None) and not url:url=f"https://t.me/{g.username}"
+            if (i==0 and g.type not in ("group","supergroup")) or (i>0 and g.type!="channel"):
+                state="Konfigurasi tidak valid"
+            elif not me:
+                state="Belum bisa dicek"
+            else:
+                rights=await bot.get_chat_member(g.id,me.id)
+                if rights.status not in ("administrator","creator") or (i==2 and rights.status!="creator" and not getattr(rights,"can_post_messages",False)):
+                    state="Bot belum punya izin admin"
+                else:
+                    member=await bot.get_chat_member(g.id,uid)
+                    if member.status in ("member","administrator","creator"):state="Terverifikasi"
+                    elif member.status in ("restricted","kicked"):state="Akses dibatasi"
+                    else:state="Belum join" if i==0 else "Belum subscribe"
+        except Exception:
+            log.warning("Unsent membership unavailable for %s",label)
+        groups.append(g);states.append(state);urls.append(url)
+    actual_groups=[g for g in groups if g is not None]
+    if len({g.id for g in actual_groups})!=len(actual_groups) or "Konfigurasi tidak valid" in states:
+        return None,"Konfigurasi channel Unsent belum valid. Hubungi staff.",[]
+    links=[];channel_links=[]
+    missing_link=False
+    for i,(label,state,url) in enumerate(zip(labels,states,urls)):
+        if i==0 and state=="Terverifikasi":continue
+        if url:
+            icon="✅ " if state=="Terverifikasi" else "➕ " if state.startswith("Belum join") or state.startswith("Belum subscribe") else ""
+            btn=B(icon+label,url=url)
+            if i==0:links.append([btn])
+            else:channel_links.append(btn)
+        elif state!="Terverifikasi":missing_link=True
+    if channel_links:links.append(channel_links)
+    if any(s!="Terverifikasi" for s in states):
+        checklist="\n".join(f"{'✅' if state=='Terverifikasi' else '❌' if state.startswith('Belum join') or state.startswith('Belum subscribe') else '⚠️'} {label}: {state}" for label,state in zip(labels,states))
+        if any(state not in ("Terverifikasi","Belum join","Belum subscribe") for state in states):
+            heading="Keanggotaan belum bisa diverifikasi.\n"
+            footer="\n\nHubungi staff jika izin bot atau channel bermasalah."
+        else:
+            heading="Lengkapi akses terlebih dahulu.\n"
+            footer="\n\nBuka channel, subscribe, lalu tekan Cek ulang."
+        if missing_link:footer+="\nLink private belum tersedia; hubungi staff."
+        return None,heading+"\n"+checklist+footer,links
+    return groups[2],None,links
 
 def blocked_menu(links):
     return K([*links,[B("Cek ulang",callback_data="mf:home")],[B("Kembali",callback_data="mem:home")]])
 
-def home_panel(ch):
-    url=join_url(settings.menfess_channel_url) or (f"https://t.me/{ch.username}" if getattr(ch,"username",None) else None)
+def home_panel(ch,links=()):
     rows=[[B("Tulis menfess",callback_data="mf:new")],[B("Kirimanku",callback_data="mf:history")]]
-    if url:rows[-1].append(B("Buka channel",url=url))
+    rows.extend(links)
     rows.append([B("Kembali",callback_data="mem:home")])
-    return ("<b>RUTHLESS / UNSENT</b>\nAda yang belum sempat lu bilang?\n\n"
+    return ("<b>RUTHLESS / UNSENT</b>\nAda yang belum sempat lu bilang?\n"
+            "✅ Grup utama · Channel utama · Unsent terverifikasi.\n\n"
             "Tulis pesan, lampirkan foto atau lagu. Nama akun tidak ditampilkan oleh bot; "
             "operator/pemilik grup dapat melacak kode kiriman jika ada laporan. Jangan masukkan data pribadi.",K(rows))
 
@@ -135,7 +154,7 @@ async def cmd(update,context):
     context.user_data.pop(KEY,None)
     context.user_data.pop("mem_awaiting",None);context.user_data.pop("admin_awaiting",None)
     ch,err,links=await gate(context.bot,update.effective_user.id)
-    text,kb=(err,blocked_menu(links)) if err else home_panel(ch)
+    text,kb=(err,blocked_menu(links)) if err else home_panel(ch,links)
     sent=await update.message.reply_text(text,parse_mode="HTML",reply_markup=kb)
     context.user_data.update(ui_panel_msg_id=sent.message_id,ui_panel_chat_id=sent.chat_id)
 
@@ -279,7 +298,7 @@ async def callback(update,context):
         if not action.startswith("mf:send:"):d.pop("previewed",None)
     if action=="mf:home":
         # Keep draft if user is only checking access; New explicitly resets.
-        text,kb=home_panel(ch)
+        text,kb=home_panel(ch,links)
         if d:kb=K([[B("Lanjut draft",callback_data="mf:draft")],*kb.inline_keyboard])
     elif action=="mf:new":
         fresh(context);text="<b>Unsent</b>\nPilih kategori pesan.";kb=categories()

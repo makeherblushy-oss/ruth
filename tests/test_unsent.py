@@ -36,9 +36,29 @@ class TestUnsent(unittest.IsolatedAsyncioTestCase):
             for missing in [-100,-10012345,-10023456]:
                 bot=FakeBot(missing)
                 chat,error,links=await mf.gate(bot,2)
-                self.assertIsNone(chat);self.assertIn("Lengkapi",error);self.assertEqual(len(links),1)
-            chat,error,_=await mf.gate(FakeBot(),2)
+                self.assertIsNone(chat);self.assertIn("Lengkapi",error)
+                buttons=[b.text for row in links for b in row]
+                self.assertTrue(any("Channel utama" in b for b in buttons))
+                self.assertTrue(any("Channel Unsent" in b for b in buttons))
+            chat,error,links=await mf.gate(FakeBot(),2)
             self.assertEqual(chat.id,-10023456);self.assertIsNone(error)
+            self.assertEqual(len(links[0]),2)
+            msg,kb=mf.home_panel(chat,links)
+            self.assertIn("terverifikasi",msg)
+            self.assertTrue(any(b.url for row in kb.inline_keyboard for b in row))
+
+    async def test_one_channel_inaccessible_keeps_other_check_and_links(self):
+        from telegram.error import BadRequest
+        class Inaccessible(FakeBot):
+            async def get_chat(self,ref):
+                if ref=="@maincircle":raise BadRequest("chat not found")
+                return await super().get_chat(ref)
+        with patch.object(mf,"settings",self.conf),patch.object(mf,"get_member_record",AsyncMock(return_value={"status":"Active"})):
+            chat,error,links=await mf.gate(Inaccessible(),2)
+            self.assertIsNone(chat)
+            self.assertIn("Channel utama: Belum bisa dicek",error)
+            self.assertIn("Channel Unsent: Terverifikasi",error)
+            self.assertEqual(len(links[0]),2)
 
     async def test_gate_disabled_unregistered_or_admin_missing(self):
         with patch.object(mf,"settings",self.conf),patch.object(mf,"get_member_record",AsyncMock(return_value={"status":"Active"})):
