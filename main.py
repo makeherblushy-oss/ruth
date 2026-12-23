@@ -45,14 +45,41 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 logger = logging.getLogger(settings.circle_name)
 
 
+async def configured_unsent_channel(chat, bot):
+    """Only the two configured Telegram channels may bypass the group guard."""
+    if chat.type != "channel":
+        return False
+    refs = [menfess.channel_id(settings.main_channel_id), menfess.channel_id(settings.menfess_channel_id)]
+    names = {str(name).casefold() for name in
+             [getattr(chat,"username",None),*(getattr(chat,"active_usernames",None) or [])] if name}
+    for ref in refs:
+        if isinstance(ref,int) and ref==chat.id:
+            return True
+        if isinstance(ref,str):
+            if ref.lstrip("@").casefold() in names:
+                return True
+            # A public alias may not be included in the abbreviated update.
+            try:
+                resolved=await bot.get_chat(ref)
+                if resolved.type=="channel" and resolved.id==chat.id:return True
+            except Exception:
+                continue
+    return False
+
+
 async def enforce_allowed_groups(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     chat = update.effective_chat
-    if chat and chat.type != "private" and chat.id not in set(settings.allowed_group_ids) | {settings.main_group_id,settings.log_group_id}:
-        logger.warning("Akses ditolak dari grup tidak terdaftar (chat_id=%s)", chat.id)
+    if not chat or chat.type == "private":
+        return
+    if chat.type=="channel" and await configured_unsent_channel(chat,context.bot):
+        # Channel membership/posts are not group verification, RP or moderation updates.
+        raise ApplicationHandlerStop()
+    if chat.id not in set(settings.allowed_group_ids) | {settings.main_group_id,settings.log_group_id}:
+        logger.warning("Akses ditolak dari grup/channel tidak terdaftar (chat_id=%s)", chat.id)
         try:
             await context.bot.leave_chat(chat.id)
         except Exception:
-            logger.warning("Tidak dapat keluar dari grup asing")
+            logger.warning("Tidak dapat keluar dari grup/channel asing")
         raise ApplicationHandlerStop()
 
 

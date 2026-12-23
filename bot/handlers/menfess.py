@@ -53,7 +53,13 @@ async def gate(bot,uid):
     if not primary or not unsent:
         return None,"Unsent belum dibuka. Staff masih menyiapkan channel.",[]
     try:
-        groups=[await bot.get_chat(ref) for ref in (settings.main_group_id,primary,unsent)]
+        groups=[]
+        for label,ref in zip(("Grup utama","Channel utama","Channel Unsent"),(settings.main_group_id,primary,unsent)):
+            try:
+                groups.append(await bot.get_chat(ref))
+            except (BadRequest,Forbidden):
+                log.warning("Unsent cannot access %s; check configured ID and bot admin rights",label)
+                return None,f"{label} belum bisa dibuka oleh bot. Staff perlu cek ID dan akses admin.",[]
         if len({g.id for g in groups})!=3 or groups[0].type not in ("group","supergroup") or any(g.type!="channel" for g in groups[1:]):
             return None,"Konfigurasi channel Unsent belum valid. Hubungi staff.",[]
         me=await bot.get_me()
@@ -329,7 +335,7 @@ async def callback(update,context):
             # A click is explicit publication authorization; never forward user message.
             text=await publish(context.bot,uid,d,ch)
             # Preserve draft if validation failed, otherwise one-shot token is reserved.
-            if text.startswith(("Ada kata","Audio tidak","Lengkapi akses","Keanggotaan","Batas","Bot belum","Konfigurasi","Member belum","Unsent belum")):
+            if text.startswith(("Ada kata","Audio tidak","Lengkapi akses","Keanggotaan","Batas","Bot belum","Konfigurasi","Member belum","Unsent belum","Grup utama","Channel utama","Channel Unsent","Database belum")):
                 kb=keyboard([[("Edit lagi","mf:draft")]],"mf:home")
             else:
                 context.user_data.pop(KEY,None);kb=keyboard([[("Kirimanku","mf:history"),("Tulis lagi","mf:new")]],"mf:home")
