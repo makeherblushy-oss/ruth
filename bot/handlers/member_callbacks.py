@@ -9,6 +9,20 @@ from bot.utils.permissions import get_member_record
 from bot.utils.ui_helper import edit_tracked_panel, smart_render
 
 
+async def fetch_ic_photo_bytes(context, telegram_id):
+    """Explicit IC photo overrides Telegram profile photo, if member supplied one."""
+    async with db.POOL.acquire() as conn:
+        file_id=await conn.fetchval("SELECT ic_photo_file_id FROM users WHERE telegram_id=$1",telegram_id)
+    if file_id:
+        try:
+            f=await context.bot.get_file(file_id)
+            return bytes(await f.download_as_bytearray())
+        except Exception:
+            # Do not silently replace an intentionally selected IC photo with account picture.
+            return None
+    return await fetch_telegram_avatar_bytes(context,telegram_id)
+
+
 async def fetch_telegram_avatar_bytes(context: ContextTypes.DEFAULT_TYPE, telegram_id: int) -> bytes | None:
     """Mengunduh foto profil terbaru pengguna dari Telegram API."""
     try:
@@ -29,21 +43,25 @@ from bot.utils.panel_flow import keyboard,valid_panel,begin,flow_valid,call_hand
 def member_home_keyboard(rec=None):
     rows=[[("Profil","mem:profile"),("Circle","mem:circle")],
           [("Roleplay","mem:rp"),("Bantuan","mem:help")]]
+    if settings.main_channel_id and settings.menfess_channel_id:
+        rows.append([("Unsent · Menfess","mf:home")])
     if rec and (rec.get("hierarchy_level") or 6)<=5 and rec.get("status")=="Active":
         rows.append([("Panel staff","mem:staff_panel")])
     return keyboard(rows)
 
 def home_text(rec):
+    status="Akses aktif" if rec.get("status")=="Active" else "Akses terbatas"
     return (f"<b>{html.escape(settings.circle_name)}</b>\n"
-            f"{html.escape(rec['display_name'])} · <code>{rec['member_code']}</code>\n"
-            f"{html.escape(rec['role_name'] or 'Member')} · {html.escape(rec['status'])}")
+            f"<b>{html.escape(rec.get('display_name') or 'Member')}</b>\n"
+            f"<code>{html.escape(str(rec.get('member_code') or '—'))}</code> · {html.escape(rec.get('role_name') or 'Member')}\n\n"
+            f"<b>{status}</b>\nMau ke mana hari ini?")
 
 def back(action="mem:home",rows=()):
     return keyboard(list(rows),action)
 
 FORMS={
-    "name":("Nama baru (maks 64 karakter)","mem:profile"),
-    "bio":("Bio baru (maks 250 karakter)","mem:profile"),
+    "name":("Nama baru (maks 64 karakter)","mem:edit_profile"),
+    "bio":("Bio baru (maks 250 karakter)","mem:edit_profile"),
     "character":("Nama karakter | Bio singkat","mem:rp"),
     "claim":("Nama face claim","mem:rp"),
     "suggest":("Saran untuk staff","mem:help"),
@@ -92,6 +110,7 @@ async def member_callback(update,context):
         await q.answer("Selesaikan verifikasi dahulu.",show_alert=True);return
     rec=dict(rec)
     action=q.data
+    if context.user_data.get("unsent_draft"):context.user_data["unsent_draft"].pop("input",None)
     recovery={"mem:home","mem:profile","mem:help","mem:check","mem:rules","mem:form:complaint","mem:confirm","mem:feedback"}
     if rec["status"]!="Active" and action not in recovery:
         await q.answer("Akses circle terbatas. Cek status atau hubungi staff.",show_alert=True);return
@@ -108,23 +127,44 @@ async def member_callback(update,context):
             text="Akses staff tidak tersedia."
         else:
             async with db.POOL.acquire() as conn:
-                text=await dashboard._render_home_text(conn)
-            kb=dashboard.build_dashboard_home_keyboard(rec)
+                text,kb=await dashboard.home_panel(conn,rec)
     elif action=="mem:profile":
-        text=home_text(rec)+"\n"+html.escape(rec.get("bio") or "Bio belum diisi")
-        kb=back("mem:home",[[("Edit nama","mem:form:name"),("Edit bio","mem:form:bio")],
-            [("Kartu member","mem:card"),("Status saya","mem:check")]])
+        text=(f"<b>Profil</b>\n<b>{html.escape(rec['display_name'])}</b>\n"
+              f"<code>{html.escape(rec['member_code'])}</code> · {html.escape(rec.get('role_name') or 'Member')}\n\n"
+              f"Identitas kamu di Ruthless.\n{html.escape(rec.get('bio') if rec.get('bio') not in (None,'','-') else 'Bio belum diisi.')}")
+        kb=back("mem:home",[[("Member Pass","mem:card")],[("Edit profil","mem:edit_profile"),("Status saya","mem:check")]])
+    elif action=="mem:edit_profile":
+        text="<b>Edit profil</b>\nNama, bio dan foto IC bisa diubah tanpa mengganti Member ID."
+        kb=back("mem:profile",[[("Edit nama","mem:form:name"),("Edit bio","mem:form:bio")],
+                               [("Foto IC","mem:photo"),("Reset foto","mem:photo_reset")]])
+    elif action=="mem:photo":
+        begin(context,"mem_awaiting","ic_photo",q)
+        text="<b>Foto IC</b>\nKirim satu foto untuk Member Pass. Tidak dipublikasikan ke grup atau channel."
+        kb=keyboard([],"mem:edit_profile")
+    elif action=="mem:photo_reset":
+        begin(context,"mem_awaiting","reset_photo",q)
+        context.user_data["mem_awaiting"]["value"]="reset"
+        text="Kembali menggunakan foto profil Telegram atau monogram jika tidak tersedia?"
+        kb=keyboard([[("Reset","mem:confirm"),("Batal","mem:edit_profile")]])
     elif action=="mem:circle":
-        text="<b>Circle</b>\nKenali anggota dan agenda."
+        text="<b>Circle</b>\nKenali anggota, cek agenda, atau ikut obrolan circle."
         kb=back("mem:home",[[("Anggota","mem:list:0"),("Peraturan","mem:rules")],
-            [("Agenda","mem:events"),("Staff","mem:staff")],[("Interaksi","mem:social")]])
+            [("Agenda","mem:events"),("Staff","mem:staff")],[("Interaksi","mem:social"),("Unsent","mf:home")]])
     elif action=="mem:social":
-        text="<b>Interaksi</b>"
-        kb=back("mem:circle",[[("Daily","mem:daily"),("Pertanyaan","mem:question")],[("Quote","mem:quote"),("Confess","mem:form:confess")]])
+        text="<b>Interaksi</b>\nMulai obrolan dengan pertanyaan, quote atau kegiatan harian."
+        kb=back("mem:circle",[[("Daily","mem:daily"),("Pertanyaan","mem:question")],[("Quote","mem:quote"),("Unsent","mf:home")]])
     elif action=="mem:rp":
-        text="<b>Roleplay</b>\nKarakter, face claim dan ide scene."
-        kb=back("mem:home",[[("Karakter","mem:char"),("Edit karakter","mem:form:character")],
-            [("Cari FC","mem:claims"),("Klaim FC","mem:form:claim")],[("Lepas FC","mem:unclaim"),("Starter","mem:starter")]])
+        text="<b>Roleplay</b>\nBangun karakter dan cerita kamu.\nAtur face claim sebelum bermain."
+        kb=back("mem:home",[[("Karakter","mem:rp_char"),("Face claim","mem:rp_fc")],[("Starter","mem:starter"),("Scene","mem:rp_scene")]])
+    elif action=="mem:rp_char":
+        text="<b>Karakter</b>\nLihat atau ubah identitas karakter kamu."
+        kb=back("mem:rp",[[("Karakter saya","mem:char"),("Edit karakter","mem:form:character")]])
+    elif action=="mem:rp_fc":
+        text="<b>Face claim</b>\nCek daftar FC sebelum klaim; satu klaim aktif per member."
+        kb=back("mem:rp",[[("Cari FC","mem:claims"),("Klaim FC","mem:form:claim")],[("Lepas FC","mem:unclaim")]])
+    elif action=="mem:rp_scene":
+        text="<b>Scene</b>\nDi grup RP gunakan /startscene untuk memulai, /joinscene untuk ikut dan /endscene untuk menutup. Ketik /scene untuk ide."
+        kb=back("mem:rp")
     elif action=="mem:help":
         text="<b>Bantuan</b>\nSaran dan keluhan dikirim ke staff. Staff dapat melihat identitas pengirim."
         kb=back("mem:home",[[("Saran","mem:form:suggest"),("Keluhan","mem:form:complaint")],[("Status saya","mem:check"),("Status bantuan","mem:feedback")],[("Peraturan","mem:rules")]])
@@ -136,9 +176,9 @@ async def member_callback(update,context):
     elif action=="mem:card":
         async with db.POOL.acquire() as conn:
             rec["char_name"]=await conn.fetchval("SELECT char_name FROM characters WHERE user_id=$1",rec["id"])
-        avatar=await fetch_telegram_avatar_bytes(context,rec["telegram_id"])
+        avatar=await fetch_ic_photo_bytes(context,rec["telegram_id"])
         buf=generate_member_card(member=rec,avatar_bytes=avatar)
-        sent=await context.bot.send_photo(q.message.chat_id,buf,caption=f"Member ID · {rec['member_code']}",reply_markup=back("mem:profile"))
+        sent=await context.bot.send_photo(q.message.chat_id,buf,caption=f"Member Pass · {rec['member_code']}",reply_markup=back("mem:profile"))
         context.user_data["ui_panel_msg_id"]=sent.message_id
         context.user_data["ui_panel_chat_id"]=sent.chat_id
         try: await q.message.delete()
@@ -159,6 +199,9 @@ async def member_callback(update,context):
     elif action.startswith("mem:rsvp:"):
         text=await call_handler(circle.attendance_cmd,update,context,[action.split(":")[-1]])
         kb=back("mem:events")
+    elif action=="mem:form:confess":
+        text="Confess pindah ke Unsent, channel khusus untuk menfess."
+        kb=back("mem:social",[[("Buka Unsent","mf:home")]])
     elif action.startswith("mem:form:") and action.split(":")[-1] in FORMS:
         kind=action.split(":")[-1];label,prev=FORMS[kind]
         begin(context,"mem_awaiting",kind,q)
@@ -179,6 +222,10 @@ async def member_callback(update,context):
         context.user_data.pop("mem_awaiting",None)
         if rec["status"]!="Active" and kind!="complaint":
             text="Aksi tidak tersedia karena status keanggotaan."
+        elif kind=="reset_photo":
+            async with db.POOL.acquire() as conn:
+                await conn.execute("UPDATE users SET ic_photo_file_id=NULL WHERE id=$1",rec["id"])
+            text="Foto IC direset.";kb=back("mem:edit_profile")
         elif kind in ("name","bio"):
             field="display_name" if kind=="name" else "bio"
             async with db.POOL.acquire() as conn:
@@ -204,6 +251,17 @@ async def handle_member_interactive_input(update,context):
     kind=flow["kind"]
     if not rec or (rec["status"]!="Active" and kind!="complaint"):
         context.user_data.pop("mem_awaiting",None);return False
+    if kind=="ic_photo":
+        msg=update.message
+        if not msg.photo or msg.media_group_id or (msg.photo[-1].file_size or 0)>10*1024*1024:
+            await msg.reply_text("Kirim satu foto Telegram, maksimal 10 MB.")
+            return True
+        async with db.POOL.acquire() as conn:
+            await conn.execute("UPDATE users SET ic_photo_file_id=$1 WHERE id=$2",msg.photo[-1].file_id,rec["id"])
+        context.user_data.pop("mem_awaiting",None)
+        await edit_tracked_panel(context,msg,"Foto IC disimpan. Member Pass siap dibuat.",back("mem:profile",[[("Member Pass","mem:card")]]))
+        return True
+    if not update.message.text:return False
     val=(update.message.text or "").strip()
     cap={"name":64,"bio":250,"character":350,"claim":64,"suggest":600,"complaint":600,"confess":600,"find":64}.get(kind,0)
     if not val or len(val)>cap:

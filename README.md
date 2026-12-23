@@ -22,3 +22,14 @@ Circle RP Telegram · Compact Foundation V1
 - JSON backup di PM operator adalah snapshot data, bukan pengganti pg_dump. Full backup sebelum deploy.
 - Sebelum restart, selesaikan scene lama yang sedang direkam (kode lama menyimpan di RAM) dan form yang masih aktif. Tombol gate lama perlu review staff jika user masih terkunci.
 - Run offline tests: python -m unittest discover -s tests -v (deps installed). Tests use dummy credentials; no real Telegram or DB.
+
+## Premium V1.1 / Unsent
+- Member Pass landscape 1080×620 dengan foto IC opsional (Profil → Edit profil → Foto IC), fallback foto Telegram atau monogram, tanpa QR palsu. /card di PM.
+- Member Hub dan dashboard native Telegram; prioritas laporan nyata, detail pemulihan akses, menu lama ditata ulang. Akses mute/unmute, welcome/bye dan verifikasi masuk tetap.
+- /menfess, /unsent, dan /confess membuka Unsent di PM. Terbit langsung setelah preview dan konfirmasi jika member aktif di database, masih tergabung di grup utama, dan subscribe kedua channel. Bot harus admin untuk mengecek anggota; Unsent harus boleh Post Messages.
+- Railway variables: MAIN_CHANNEL_ID, MENFESS_CHANNEL_ID (ID numerik -100… direkomendasikan; @username untuk channel publik juga bisa). Opsional MAIN_CHANNEL_URL, MENFESS_CHANNEL_URL, MAIN_GROUP_URL untuk URL undangan t.me. Jangan ubah MAIN_GROUP_ID. Kedua channel harus terpisah dan bukan grup utama. Jika belum disetel, Unsent tertutup tanpa mengganggu bot.
+- Teks maksimum 600 UTF-16 unit, satu foto, tautan Spotify/YouTube atau MP3/M4A maksimum 10 MB (file dengan tag umum audio dibersihkan; jika foto + file audio, file lagu terbit sebagai pesan terkait). Jangan kirim media yang memuat identitas, data pribadi atau audio yang tidak berhak dibagikan.
+- No review queue. Kata terlarang, jeda 60 detik, maksimum 5 kiriman per 24 jam, token per draft dan ledgers untuk mencegah kiriman ganda. Draft PM berlaku 15 menit dalam memori; restart tidak menyimpan draft. Kirimanku menampilkan kiriman terakhir dan link post publik/privat bagi subscriber. Status tidak pasti jangan langsung diulang.
+- Identitas pengirim tidak dicantumkan atau di-forward pada channel. Operator dan pemilik grup asli dapat menjalankan /menfessaudit MF-0024 di PM untuk kasus laporan. Member dapat mengirim keluhan dengan kode post melalui Bantuan. Metadata kiriman disimpan di PostgreSQL; teks/media tidak disalin ke DB. Penghapusan post menggunakan admin channel Telegram.
+- Startup mengisi deskripsi/About profil bot apabila kosong; deskripsi lama yang sudah terisi tidak diubah.
+- Migrasi aditif: users.ic_photo_file_id + menfess_posts. Backup full PostgreSQL sebelum deploy. Bot dan DB lama tidak perlu diganti.

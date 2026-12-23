@@ -1,0 +1,140 @@
+"""Offline unit coverage for Unsent and Premium V1.1."""
+import unittest
+from dataclasses import replace
+from types import SimpleNamespace as S
+from unittest.mock import AsyncMock, patch
+from datetime import datetime, timezone
+from PIL import Image
+from test_ruthless import Conn
+from bot import database as db
+from bot.handlers import menfess as mf, dashboard
+from bot.utils.card_generator import generate_member_card
+
+class FakeBot:
+    def __init__(self,missing=None,bot_right=True):
+        self.missing=missing;self.bot_right=bot_right
+        self.send_message=AsyncMock(return_value=S(message_id=12))
+        self.send_photo=AsyncMock(return_value=S(message_id=13))
+        self.send_audio=AsyncMock(return_value=S(message_id=14))
+    async def get_chat(self,ref):
+        i={"@maincircle":-10012345,"@unsentcircle":-10023456}.get(ref,ref)
+        return S(id=i,type="supergroup" if i==-100 else "channel",username="example_"+str(abs(i)))
+    async def get_me(self):return S(id=99,username="ruthfixturebot")
+    async def get_chat_member(self,chat,uid):
+        if uid==99:return S(status="administrator" if self.bot_right else "member",can_post_messages=self.bot_right)
+        return S(status="left" if self.missing==chat else "member")
+
+class TestUnsent(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.old=db.POOL
+        self.conf=replace(mf.settings,main_channel_id="@maincircle",menfess_channel_id="@unsentcircle")
+        db.POOL=S(acquire=lambda:Conn())
+    async def asyncTearDown(self):db.POOL=self.old
+
+    async def test_gate_requires_all_three(self):
+        with patch.object(mf,"settings",self.conf),patch.object(mf,"get_member_record",AsyncMock(return_value={"status":"Active"})):
+            for missing in [-100,-10012345,-10023456]:
+                bot=FakeBot(missing)
+                chat,error,links=await mf.gate(bot,2)
+                self.assertIsNone(chat);self.assertIn("Lengkapi",error);self.assertEqual(len(links),1)
+            chat,error,_=await mf.gate(FakeBot(),2)
+            self.assertEqual(chat.id,-10023456);self.assertIsNone(error)
+
+    async def test_gate_disabled_unregistered_or_admin_missing(self):
+        with patch.object(mf,"settings",self.conf),patch.object(mf,"get_member_record",AsyncMock(return_value={"status":"Active"})):
+            self.assertIsNotNone((await mf.gate(FakeBot(bot_right=False),2))[1])
+        with patch.object(mf,"settings",self.conf),patch.object(mf,"get_member_record",AsyncMock(return_value={"status":"Restricted"})):
+            self.assertIsNotNone((await mf.gate(FakeBot(),2))[1])
+        with patch.object(mf,"settings",replace(self.conf,menfess_channel_id="")),patch.object(mf,"get_member_record",AsyncMock(return_value={"status":"Active"})):
+            self.assertIn("belum dibuka",(await mf.gate(FakeBot(),2))[1])
+        with patch.object(mf,"settings",replace(self.conf,menfess_channel_id="@maincircle")),patch.object(mf,"get_member_record",AsyncMock(return_value={"status":"Active"})):
+            self.assertIn("belum valid",(await mf.gate(FakeBot(),2))[1])
+
+    async def test_html_and_music_url(self):
+        d={"category":"someone","body":"<b>hey & you</b>"}
+        self.assertIn("&lt;b&gt;hey &amp; you",mf.post_text(d,7))
+        for bad in ("http://open.spotify.com/track/x","https://open.spotify.com.evil.test/x","https://open.spotify.com@evil.test/x","javascript:alert(1)","https://www.youtube.com:17/watch?v=x"):
+            self.assertIsNone(mf.music_url(bad))
+        self.assertIsNotNone(mf.music_url("https://open.spotify.com/track/example"))
+
+    async def test_card_actual_dimensions(self):
+        image=Image.open(generate_member_card({"member_code":"RTH-0012","display_name":"A long IC name with multiple words to check fit","role_name":"Member","joined_at":datetime.now(timezone.utc)}))
+        self.assertEqual(image.size,(1080,620))
+
+    async def test_staff_priority(self):
+        con=S(fetchval=AsyncMock(side_effect=[2,1,3]))
+        text,kb=await dashboard.home_panel(con,{"display_name":"Ken"})
+        self.assertIn("2 laporan",text)
+        self.assertEqual(kb.inline_keyboard[0][0].callback_data,"dash:reports")
+
+class TestPublication(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.old=db.POOL
+        self.conf=replace(mf.settings,main_channel_id="@maincircle",menfess_channel_id="@unsentcircle")
+        class Store(Conn):
+            async def fetch(self,q,*args):return []
+            async def fetchrow(self,q,*args):return {"id":24,"status":"sent"} if getattr(self,"reserved",False) else None
+            async def fetchval(self,q,*args):
+                if "RETURNING id" in q:
+                    self.reserved=True;return 24
+                return 0
+        self.store=Store();db.POOL=self.store
+        self.bot=FakeBot()
+        self.ch=S(id=-10023456)
+        self.d={"key":"fixture-draft","category":"someone","body":"<hello>","photo":"photo-file",
+                "song":"https://open.spotify.com/track/example","audio":None}
+        self.patch1=patch.object(mf,"settings",self.conf);self.patch1.start()
+        self.patch2=patch.object(mf,"get_member_record",AsyncMock(return_value={"status":"Active"}));self.patch2.start()
+    async def asyncTearDown(self):
+        self.patch2.stop();self.patch1.stop();db.POOL=self.old
+
+    async def test_publish_photo_link_and_duplicate(self):
+        res=await mf.publish(self.bot,777,self.d,self.ch)
+        self.assertIn("Menfess terbit",res)
+        self.bot.send_photo.assert_awaited_once()
+        args,kw=self.bot.send_photo.await_args
+        self.assertEqual(args[0],self.ch.id)
+        self.assertIn("&lt;hello&gt;",kw["caption"])
+        self.assertNotIn("777",kw["caption"])
+        self.assertEqual(kw["reply_markup"].inline_keyboard[0][0].url,self.d["song"])
+        again=await mf.publish(self.bot,777,self.d,self.ch)
+        self.assertIn("sudah diproses",again)
+        self.bot.send_photo.assert_awaited_once()
+        self.assertTrue(any("pg_advisory_xact_lock" in q for q,a in self.store.queries))
+
+    async def test_subscriber_leaves_after_preview(self):
+        self.bot.missing=-10023456
+        result=await mf.publish(self.bot,777,self.d,self.ch)
+        self.assertIn("Lengkapi",result)
+        self.bot.send_photo.assert_not_awaited()
+        self.assertFalse(getattr(self.store,"reserved",False))
+
+    async def test_partial_audio_delivery_does_not_repost(self):
+        from io import BytesIO
+        from telegram.error import BadRequest
+        self.bot.send_audio.side_effect=BadRequest("fixture")
+        with patch.object(mf,"prepare_audio",AsyncMock(return_value=BytesIO(b"fixture"))):
+            result=await mf.publish(self.bot,777,{**self.d,"song":None,"audio":"audio"},self.ch)
+        self.assertIn("soundtrack tambahan gagal",result)
+        self.assertTrue(any("partial" in a for q,a in self.store.queries))
+        self.bot.send_photo.assert_awaited_once()
+
+    async def test_ambiguous_telegram_error_is_not_success(self):
+        from telegram.error import TimedOut
+        self.bot.send_photo.side_effect=TimedOut()
+        result=await mf.publish(self.bot,777,self.d,self.ch)
+        self.assertIn("belum bisa dipastikan",result)
+        self.assertTrue(any("uncertain" in a for q,a in self.store.queries))
+        await mf.publish(self.bot,777,self.d,self.ch)
+        self.bot.send_photo.assert_awaited_once()
+
+    async def test_registered_handlers(self):
+        import main,os
+        from telegram.ext import Application, CommandHandler, CallbackQueryHandler
+        captured=[]
+        with patch.dict(os.environ,{key:"" for key in ("HTTP_PROXY","HTTPS_PROXY","ALL_PROXY","http_proxy","https_proxy","all_proxy")}),patch.object(Application,"run_polling",lambda app,**kwargs: captured.append(app)):
+            main.main()
+        app=captured[0]
+        self.assertTrue(any(isinstance(h,CommandHandler) and "menfess" in h.commands for h in app.handlers[0]))
+        self.assertTrue(any(isinstance(h,CallbackQueryHandler) and h.pattern.pattern=="^mf:" for h in app.handlers[0]))
+        await app.bot.shutdown()

@@ -138,41 +138,8 @@ async def vote_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 @require_member
 async def confess_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not update.message or not update.effective_user:
-        return
-
-    confession = " ".join(context.args).strip()
-    if not confession or len(confession) > 600:
-        await update.message.reply_text(
-            "Format: <code>/confess [Pesan Anonim Maks 600 Karakter]</code>",
-            parse_mode="HTML",
-        )
-        return
-
-    if update.effective_chat.type != "private":
-        await update.message.reply_text("Confess hanya lewat PM. Staff dapat mengetahui identitas pengirim.")
-        return
-
-    member = context.user_data["member"]
-    await context.bot.send_message(
-        chat_id=settings.main_group_id,
-        text=(
-            f"<b>{settings.circle_name} • ANONYMOUS CONFESSION</b>\n\n"
-            f"<i>“{html.escape(confession)}”</i>"
-        ),
-        parse_mode="HTML",
-    )
-    try:
-        await context.bot.send_message(
-            chat_id=settings.log_group_id,
-            text=(
-                f"<b>{settings.circle_name} • CONFESS AUDIT</b>\n"
-                f"Pengirim Asli: <code>{member['member_code']}</code> ({html.escape(member['display_name'])})"
-            ),
-            parse_mode="HTML",
-        )
-    except Exception:
-        pass
+    from bot.handlers.menfess import cmd
+    await cmd(update,context)
 
 
 @require_member

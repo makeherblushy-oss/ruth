@@ -4,7 +4,7 @@ from telegram.ext import ContextTypes
 from bot import database as db
 from bot.config import settings
 from bot.lifecycle import ensure_registered,present
-from bot.handlers.member_callbacks import fetch_telegram_avatar_bytes, member_home_keyboard
+from bot.handlers.member_callbacks import fetch_ic_photo_bytes, member_home_keyboard, home_text
 from bot.utils.card_generator import generate_member_card
 from bot.utils.permissions import (
     get_member_record,
@@ -58,15 +58,8 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     context.user_data.pop("mem_awaiting",None)
     context.user_data.pop("admin_awaiting",None)
-    sent = await update.message.reply_text(
-        f"<b>{settings.circle_name}</b>\n"
-        f"• ID: <code>{rec.get('member_code')}</code>\n"
-        f"• Nama: <b>{html.escape(rec.get('display_name') or user.full_name)}</b>\n"
-        f"• Role: <b>{html.escape(rec.get('role_name') or 'Member')}</b>\n\n"
-        "Pilih menu cepat di bawah ini atau ketik <code>/help</code> untuk daftar perintah:",
-        reply_markup=member_home_keyboard(rec),
-        parse_mode="HTML",
-    )
+    if context.user_data.get("unsent_draft"):context.user_data["unsent_draft"].pop("input",None)
+    sent = await update.message.reply_text(home_text(rec),reply_markup=member_home_keyboard(rec),parse_mode="HTML")
     context.user_data["ui_panel_msg_id"] = sent.message_id
     context.user_data["ui_panel_chat_id"] = sent.chat_id
 
@@ -75,7 +68,7 @@ async def help_cmd(update,context):
     if not update.message:return
     me=await context.bot.get_me()
     from telegram import InlineKeyboardButton,InlineKeyboardMarkup
-    await update.message.reply_text("Ruthless membantu identitas, agenda, roleplay dan bantuan circle. Buka menu untuk memilih aktivitas; staff dapat memakai /dashboard. Untuk tindakan moderasi cepat, reply pesan target dengan /warn, /mute atau /unmute sesuai hak.",
+    await update.message.reply_text("Buka /start untuk Member Hub, /card untuk Member Pass, atau /menfess untuk Unsent. Staff dapat memakai /dashboard. Moderasi cepat: reply pesan target dengan /warn, /mute atau /unmute sesuai hak.",
         reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Buka menu",url=f"https://t.me/{me.username}?start=hub")]]))
 
 
@@ -148,6 +141,13 @@ async def card_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.message or db.POOL is None:
         return
 
+    if update.effective_chat.type!="private":
+        from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+        me=await context.bot.get_me()
+        await update.message.reply_text("Member Pass tersedia di PM. Kamu bisa membagikan kartunya sendiri.",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Buka bot",url=f"https://t.me/{me.username}")]]))
+        return
+
     rec = dict(context.user_data["member"])
     async with db.POOL.acquire() as conn:
         char_name = await conn.fetchval(
@@ -156,13 +156,13 @@ async def card_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         )
 
     rec["char_name"] = char_name
-    avatar_bytes = await fetch_telegram_avatar_bytes(context, rec["telegram_id"])
+    avatar_bytes = await fetch_ic_photo_bytes(context, rec["telegram_id"])
     card_buf = generate_member_card(member=rec, avatar_bytes=avatar_bytes)
 
     await update.message.reply_photo(
         photo=card_buf,
         caption=(
-            f"<b>{settings.circle_name} • VIP MEMBERSHIP CARD</b>\n"
+            f"<b>{settings.circle_name} • MEMBER PASS</b>\n"
             f"ID: <code>{rec.get('member_code')}</code> • <b>{html.escape(rec.get('display_name') or 'Member')}</b>"
         ),
         parse_mode="HTML",

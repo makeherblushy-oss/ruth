@@ -46,6 +46,11 @@ class Settings:
     default_mute_minutes: int
     anti_flood_limit: int
     anti_flood_window_sec: int
+    main_channel_id: str = ""
+    menfess_channel_id: str = ""
+    main_channel_url: str = ""
+    menfess_channel_url: str = ""
+    main_group_url: str = ""
 
 
 def load_settings() -> Settings:
@@ -63,6 +68,11 @@ def load_settings() -> Settings:
         default_mute_minutes=_get_int("DEFAULT_MUTE_MINUTES"),
         anti_flood_limit=_get_int("ANTI_FLOOD_LIMIT"),
         anti_flood_window_sec=_get_int("ANTI_FLOOD_WINDOW_SEC"),
+        main_channel_id=os.getenv("MAIN_CHANNEL_ID","").strip(),
+        menfess_channel_id=os.getenv("MENFESS_CHANNEL_ID","").strip(),
+        main_channel_url=os.getenv("MAIN_CHANNEL_URL","").strip(),
+        menfess_channel_url=os.getenv("MENFESS_CHANNEL_URL","").strip(),
+        main_group_url=os.getenv("MAIN_GROUP_URL","").strip(),
     )
 
 

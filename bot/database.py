@@ -286,6 +286,15 @@ async def init_db() -> None:
         await conn.execute("""
             ALTER TABLE memberships ADD COLUMN IF NOT EXISTS updated_by BIGINT;
             ALTER TABLE events ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'Scheduled';
+            ALTER TABLE users ADD COLUMN IF NOT EXISTS ic_photo_file_id TEXT;
+            CREATE TABLE IF NOT EXISTS menfess_posts (
+                id BIGSERIAL PRIMARY KEY, request_key TEXT NOT NULL UNIQUE,
+                telegram_id BIGINT NOT NULL, category TEXT NOT NULL,
+                channel_id BIGINT NOT NULL, status TEXT NOT NULL DEFAULT 'sending',
+                message_id BIGINT, audio_message_id BIGINT, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                finished_at TIMESTAMPTZ
+            );
+            CREATE INDEX IF NOT EXISTS menfess_posts_sender ON menfess_posts(telegram_id, created_at DESC);
             CREATE TABLE IF NOT EXISTS member_feedback (
                 id BIGSERIAL PRIMARY KEY, telegram_id BIGINT NOT NULL, kind TEXT NOT NULL,
                 body TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'Open', created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),

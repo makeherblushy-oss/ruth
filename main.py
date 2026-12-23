@@ -28,6 +28,7 @@ from bot.handlers import (
     greetings,
     member,
     member_callbacks,
+    menfess,
     moderation,
     roleplay,
     social,
@@ -176,7 +177,9 @@ async def verification_gate_callback(update: Update, context: ContextTypes.DEFAU
 async def route_interactive_text_inputs(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.effective_chat or update.effective_chat.type != "private":
         return
-    if context.user_data.get("admin_awaiting") and await dashboard.handle_admin_interactive_input(update, context):
+    if await menfess.handle_input(update,context):
+        raise ApplicationHandlerStop()
+    if update.message.text and context.user_data.get("admin_awaiting") and await dashboard.handle_admin_interactive_input(update, context):
         raise ApplicationHandlerStop()
     if context.user_data.get("mem_awaiting") and await member_callbacks.handle_member_interactive_input(update, context):
         raise ApplicationHandlerStop()
@@ -270,7 +273,7 @@ async def build_database_backup_buffer(conn) -> tuple[io.BytesIO, str, int]:
         "reports", "filter_categories", "forbidden_words", "filter_exemptions",
         "filter_logs", "events", "attendance", "characters", "faceclaims",
         "rp_scenes", "announcements", "notifications", "bot_settings",
-        "moderation_operations","rp_scene_participants","member_feedback",
+        "moderation_operations","rp_scene_participants","member_feedback","menfess_posts",
     ]
     snapshot: dict[str, list[dict]] = {}
     for tbl in tables:
@@ -397,6 +400,15 @@ async def reconcile_restrictions(context):
 
 async def on_startup(application) -> None:
     await db.init_db()
+    # Fill only empty public bot profile fields. Never replace manual wording.
+    try:
+        bot=application.bot
+        if not (await bot.get_my_short_description()).short_description:
+            await bot.set_my_short_description("Ruthless, your place in the circle. Member identity · roleplay · community")
+        if not (await bot.get_my_description()).description:
+            await bot.set_my_description("Welcome to Ruthless.\n\nKenali circle, kelola identitas IC, cek agenda, dan temukan bantuan dalam satu tempat.\n\nTekan Start untuk masuk ke Member Hub.")
+    except Exception:
+        logger.warning("Bot profile copy could not be set; startup continues.")
     tz = ZoneInfo(settings.timezone)
 
     if application.job_queue is not None:
@@ -506,7 +518,8 @@ def main() -> None:
     app.add_handler(CommandHandler("dare", social.dare_cmd))
     app.add_handler(CommandHandler("poll", social.poll_cmd))
     app.add_handler(CommandHandler("vote", social.vote_cmd))
-    app.add_handler(CommandHandler("confess", social.confess_cmd))
+    app.add_handler(CommandHandler(["confess","menfess","unsent"], menfess.cmd))
+    app.add_handler(CommandHandler("menfessaudit", menfess.audit_cmd))
     app.add_handler(CommandHandler("quote", social.quote_cmd))
     app.add_handler(CommandHandler("ship", social.ship_cmd))
     app.add_handler(CommandHandler("roast", social.roast_cmd))
@@ -538,6 +551,7 @@ def main() -> None:
     app.add_handler(CommandHandler("dashboard", dashboard.dashboard_cmd))
     app.add_handler(CallbackQueryHandler(member_callbacks.member_callback, pattern=r"^mem:"))
     app.add_handler(CallbackQueryHandler(dashboard.dashboard_callback, pattern=r"^dash:"))
+    app.add_handler(CallbackQueryHandler(menfess.callback,pattern=r"^mf:"))
 
     # 10. SYSTEM & UTILITY
     app.add_handler(CommandHandler("ping", ping_cmd))
@@ -553,7 +567,7 @@ def main() -> None:
     app.add_handler(CommandHandler("fixprofile", utility.fixprofile_cmd))
 
     app.add_handler(
-        MessageHandler((~filters.COMMAND) & filters.TEXT, route_interactive_text_inputs),
+        MessageHandler(filters.ChatType.PRIVATE & (~filters.COMMAND) & (filters.TEXT | filters.PHOTO | filters.AUDIO), route_interactive_text_inputs),
         group=0,
     )
     app.add_handler(
