@@ -1,5 +1,6 @@
 import functools
 import html
+import logging
 from telegram import Update
 from telegram.ext import ContextTypes
 from bot import database as db
@@ -60,7 +61,11 @@ def require_member(func):
                     parse_mode="HTML",
                 )
             return
-        if record["status"] == "Banned" and not is_owner(tg_user.id):
+        state=record["status"]
+        recovery={"profile_cmd","card_cmd","check_cmd","rules_cmd","complaint_cmd","status_cmd"}
+        if state!="Active" and func.__name__ not in recovery and not is_owner(tg_user.id):
+            if update.message:
+                await update.message.reply_text("Akses circle terbatas. Gunakan /check atau /complaint untuk meminta bantuan.")
             return
         context.user_data["member"] = dict(record)
         return await func(update, context, *args, **kwargs)
@@ -86,6 +91,10 @@ def require_role(min_role: str):
                     )
                 return
 
+            if not is_owner(tg_user.id) and record["status"]!="Active":
+                if update.message:
+                    await update.message.reply_text("Akses staff tidak aktif.")
+                return
             user_level = 1 if is_owner(tg_user.id) else (record["hierarchy_level"] or 6)
             if user_level > required_level:
                 if update.message:
@@ -158,17 +167,12 @@ async def log_moderation_action(
     details: str = "",
 ) -> None:
     if db.POOL is not None:
-        async with db.POOL.acquire() as conn:
-            await conn.execute(
-                """
-                INSERT INTO moderation_logs (action, actor_telegram_id, target_telegram_id, details)
-                VALUES ($1, $2, $3, $4)
-                """,
-                action,
-                actor.id,
-                target_tg_id,
-                details,
-            )
+        try:
+            async with db.POOL.acquire() as conn:
+                await conn.execute("""INSERT INTO moderation_logs (action,actor_id,target_id,details)
+                    VALUES ($1,$2,$3,$4)""",action[:64],actor.id,target_tg_id,details[:2000])
+        except Exception:
+            logging.getLogger(__name__).error("Audit entry could not be saved: %s",action[:64])
 
     target_line = f"\n• Target ID: <code>{target_tg_id}</code>" if target_tg_id else ""
     detail_line = f"\n• Detail: {html.escape(details)}" if details else ""

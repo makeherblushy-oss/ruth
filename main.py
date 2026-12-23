@@ -4,6 +4,9 @@ import json
 import logging
 import random
 import traceback
+import secrets
+from telegram.ext import TypeHandler, ApplicationHandlerStop
+from bot.lifecycle import ensure_registered, present, sync_membership
 from datetime import datetime, time as dt_time
 from zoneinfo import ZoneInfo
 from telegram import ChatPermissions, InlineKeyboardButton, InlineKeyboardMarkup, Update
@@ -43,156 +46,140 @@ logger = logging.getLogger(settings.circle_name)
 
 async def enforce_allowed_groups(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     chat = update.effective_chat
-    if not chat:
-        return
-
-    if chat.type != "private" and chat.id not in settings.allowed_group_ids:
+    if chat and chat.type != "private" and chat.id not in set(settings.allowed_group_ids) | {settings.main_group_id,settings.log_group_id}:
         logger.warning("Akses ditolak dari grup tidak terdaftar (chat_id=%s)", chat.id)
         try:
             await context.bot.leave_chat(chat.id)
-        except Exception as exc:
-            logger.error("Gagal meninggalkan grup asing %s: %s", chat.id, exc)
+        except Exception:
+            logger.warning("Tidak dapat keluar dari grup asing")
+        raise ApplicationHandlerStop()
+
+
+async def _safe_join_log(context, text):
+    try:
+        await context.bot.send_message(chat_id=settings.log_group_id,text=text,parse_mode="HTML")
+    except Exception:
+        logger.warning("Gagal mengirim log join/out")
 
 
 async def track_chat_member_updates(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    cmu = update.chat_member
-    if not cmu or not update.effective_chat:
+    cmu=update.chat_member
+    if not cmu or not update.effective_chat or update.effective_chat.id!=settings.main_group_id or db.POOL is None:
         return
-
-    if update.effective_chat.id != settings.main_group_id:
+    old,new=cmu.old_chat_member,cmu.new_chat_member
+    user=new.user
+    if user.is_bot:
         return
-
-    old_status = cmu.old_chat_member.status
-    new_status = cmu.new_chat_member.status
-    target_user = cmu.new_chat_member.user
-
-    if target_user.is_bot:
-        return
-
-    if old_status in ("left", "kicked") and new_status in ("member", "administrator"):
-        gate_enabled = True
-        if db.POOL is not None:
-            async with db.POOL.acquire() as conn:
-                gate_enabled = (await get_dynamic_setting(conn, "verification_gate")) == "on"
-
-        existing_member = await get_member_record(target_user.id)
-
-        if gate_enabled and not existing_member and not is_owner(target_user.id):
+    chat_id=settings.main_group_id
+    if not present(old) and present(new):
+        async with db.POOL.acquire() as conn:
+            gate=(await get_dynamic_setting(conn,"verification_gate"))=="on"
+        existing=await get_member_record(user.id)
+        if existing and existing["status"]=="Banned":
+            await _safe_join_log(context,f"{user.mention_html()} masuk kembali; status ban internal perlu ditinjau.")
+            return
+        if not existing and gate and not is_owner(user.id) and new.status!="administrator":
+            nonce=secrets.token_hex(8)
             try:
-                await context.bot.restrict_chat_member(
-                    chat_id=settings.main_group_id,
-                    user_id=target_user.id,
-                    permissions=ChatPermissions(can_send_messages=False),
-                )
+                await context.bot.restrict_chat_member(chat_id,user.id,ChatPermissions.no_permissions(),
+                    use_independent_chat_permissions=True)
+                actual=await context.bot.get_chat_member(chat_id,user.id)
+                if actual.status!="restricted" or getattr(actual,"can_send_messages",True):
+                    raise RuntimeError("Gate restriction not verified")
+                async with db.POOL.acquire() as conn:
+                    await conn.execute("""INSERT INTO verification_sessions(chat_id,telegram_id,nonce)
+                        VALUES($1,$2,$3) ON CONFLICT(chat_id,telegram_id) DO UPDATE SET
+                        nonce=EXCLUDED.nonce,created_at=NOW(),completed_at=NULL""",chat_id,user.id,nonce)
+                await context.bot.send_message(chat_id,
+                    f"Hai, {user.mention_html()}. Verifikasi untuk mendapatkan Member ID dan membuka akses.",
+                    reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Verifikasi & masuk",callback_data=f"vgate:{nonce}:{user.id}")]]),
+                    parse_mode="HTML")
             except Exception:
-                pass
-
-            verify_kb = InlineKeyboardMarkup(
-                [
-                    [
-                        InlineKeyboardButton(
-                            "✔ Verifikasi & Buka Akses",
-                            callback_data=f"vgate:verify:{target_user.id}",
-                        )
-                    ]
-                ]
-            )
-            await context.bot.send_message(
-                chat_id=settings.main_group_id,
-                text=(
-                    f"<b>{settings.circle_name} • SECURITY VERIFICATION</b>\n\n"
-                    f"Selamat datang, {target_user.mention_html()}.\n"
-                    "Tekan tombol di bawah ini untuk membuka akses terlebih dahulu."
-                ),
-                reply_markup=verify_kb,
-                parse_mode="HTML",
-            )
+                await _safe_join_log(context,f"Gate gagal untuk {user.mention_html()}. Periksa hak bot dan status anggota.")
+                # Do not claim welcome or open access if restriction failed.
         else:
-            await greetings.dispatch_greeting(
-                context,
-                settings.main_group_id,
-                target_user,
-                "welcome",
-            )
-
-        await context.bot.send_message(
-            chat_id=settings.log_group_id,
-            text=(
-                f"<b>{settings.circle_name} • JOIN LOG</b>\n\n"
-                f"• User: {target_user.mention_html()} (<code>{target_user.id}</code>)\n"
-                f"• Gate Active: <b>{'YES' if gate_enabled else 'NO'}</b>"
-            ),
-            parse_mode="HTML",
-        )
-
-    elif old_status in ("member", "administrator", "restricted") and new_status in ("left", "kicked"):
-        await greetings.dispatch_greeting(
-            context,
-            settings.main_group_id,
-            target_user,
-            "bye",
-        )
-        await context.bot.send_message(
-            chat_id=settings.log_group_id,
-            text=(
-                f"<b>{settings.circle_name} • DEPARTURE LOG</b>\n\n"
-                f"• User: {html.escape(target_user.full_name)} (<code>{target_user.id}</code>)\n"
-                f"• Status: <b>{new_status.upper()}</b>"
-            ),
-            parse_mode="HTML",
-        )
+            code,_=await ensure_registered(user,activate=True,telegram_status=new.status)
+            await greetings.dispatch_greeting(context,chat_id,user,"welcome")
+            await _safe_join_log(context,f"<b>Member masuk</b> · {user.mention_html()} · <code>{html.escape(code)}</code>")
+    elif present(old) and not present(new):
+        async with db.POOL.acquire() as conn:
+            await conn.execute("DELETE FROM verification_sessions WHERE chat_id=$1 AND telegram_id=$2",chat_id,user.id)
+        await sync_membership(user.id,"Banned" if new.status=="kicked" else "Left")
+        await greetings.dispatch_greeting(context,chat_id,user,"bye")
+        await _safe_join_log(context,f"<b>Member keluar</b> · {user.mention_html()} ({html.escape(new.status)})")
+    elif present(old) and present(new) and old.status!=new.status:
+        existing=await get_member_record(user.id)
+        if existing and new.status=="restricted":
+            await sync_membership(user.id,"Restricted")
+        elif existing and old.status=="restricted" and new.status in ("member","administrator"):
+            await sync_membership(user.id,"Active")
 
 
 async def verification_gate_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    query = update.callback_query
-    if not query or not query.from_user or not query.data:
+    query=update.callback_query
+    if not query or not query.data or not query.message or db.POOL is None:
         return
-
-    parts = query.data.split(":")
-    if len(parts) != 3 or not parts[2].isdigit():
+    parts=query.data.split(":")
+    if len(parts)!=3 or not parts[2].isdigit() or query.from_user.id!=int(parts[2]) or query.message.chat_id!=settings.main_group_id:
+        await query.answer("Tombol ini bukan untuk kamu.",show_alert=True)
         return
-
-    allowed_user_id = int(parts[2])
-    if query.from_user.id != allowed_user_id:
-        await query.answer("Tombol verifikasi ini hanya untuk anggota yang bersangkutan.", show_alert=True)
+    user=query.from_user
+    chat_id=settings.main_group_id
+    async with db.POOL.acquire() as conn:
+        session=await conn.fetchrow("""SELECT nonce,completed_at,created_at FROM verification_sessions
+            WHERE chat_id=$1 AND telegram_id=$2""",chat_id,user.id)
+    if not session or session["nonce"]!=parts[1] or session["completed_at"]:
+        await query.answer("Tombol sudah tidak berlaku. Hubungi staff jika akses belum terbuka.",show_alert=True)
         return
-
-    await query.answer("Verifikasi berhasil!")
+    async with db.POOL.acquire() as conn:
+        sanction=await conn.fetchval("""SELECT 1 FROM moderation_operations o
+            JOIN verification_sessions v ON v.chat_id=o.chat_id AND v.telegram_id=o.telegram_id
+            WHERE o.chat_id=$1 AND o.telegram_id=$2 AND o.created_at>=v.created_at
+            AND o.action IN ('mute','ban') AND o.result IN ('pending','success','unknown')
+            AND (o.expires_at IS NULL OR o.expires_at>NOW())
+            AND NOT EXISTS (SELECT 1 FROM moderation_operations r WHERE r.chat_id=o.chat_id AND r.telegram_id=o.telegram_id
+                AND r.id>o.id AND r.result='success' AND r.action IN ('unmute','unban')) LIMIT 1""",chat_id,user.id)
+    if sanction:
+        await query.answer("Ada proses moderasi. Hubungi staff.",show_alert=True);return
+    record=await get_member_record(user.id)
+    if record and record["status"] in ("Banned","Restricted"):
+        await query.answer("Ada sanksi aktif. Hubungi staff.",show_alert=True)
+        return
     try:
-        await context.bot.restrict_chat_member(
-            chat_id=settings.main_group_id,
-            user_id=allowed_user_id,
-            permissions=ChatPermissions(
-                can_send_messages=True,
-                can_send_polls=True,
-                can_send_other_messages=True,
-                can_add_web_page_previews=True,
-            ),
-        )
+        actual=await context.bot.get_chat_member(chat_id,user.id)
+        if not present(actual):
+            await query.answer("Kamu bukan anggota aktif grup ini.",show_alert=True)
+            return
+        if actual.status=="restricted":
+            await context.bot.restrict_chat_member(chat_id,user.id,ChatPermissions.all_permissions(),
+                use_independent_chat_permissions=True)
+        actual=await context.bot.get_chat_member(chat_id,user.id)
+        if actual.status not in ("member","administrator","creator"):
+            await query.answer("Akses belum terbuka. Minta staff periksa izin bot.",show_alert=True)
+            return
+        code,_=await ensure_registered(user,activate=True,telegram_status=actual.status)
+        async with db.POOL.acquire() as conn:
+            await conn.execute("""UPDATE verification_sessions SET completed_at=NOW()
+                WHERE chat_id=$1 AND telegram_id=$2 AND nonce=$3 AND completed_at IS NULL""",chat_id,user.id,parts[1])
+    except Exception:
+        await query.answer("Verifikasi belum selesai. Coba lagi atau hubungi staff.",show_alert=True)
+        return
+    await query.answer("Verifikasi berhasil")
+    try:
+        await query.edit_message_text(f"Member ID: {code} · Akses terbuka. Selamat datang, {user.first_name}!")
     except Exception:
         pass
-
-    try:
-        if query.message:
-            await query.message.delete()
-    except Exception:
-        pass
-
-    await greetings.dispatch_greeting(
-        context,
-        settings.main_group_id,
-        query.from_user,
-        "welcome",
-    )
+    await greetings.dispatch_greeting(context,chat_id,user,"welcome")
+    await _safe_join_log(context,f"<b>Verifikasi</b> · {user.mention_html()} · <code>{html.escape(code)}</code>")
 
 
 async def route_interactive_text_inputs(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if context.user_data.get("admin_awaiting"):
-        await dashboard.handle_admin_interactive_input(update, context)
+    if not update.effective_chat or update.effective_chat.type != "private":
         return
-    if context.user_data.get("mem_awaiting"):
-        await member_callbacks.handle_member_interactive_input(update, context)
-        return
+    if context.user_data.get("admin_awaiting") and await dashboard.handle_admin_interactive_input(update, context):
+        raise ApplicationHandlerStop()
+    if context.user_data.get("mem_awaiting") and await member_callbacks.handle_member_interactive_input(update, context):
+        raise ApplicationHandlerStop()
 
 
 async def job_event_reminder_30m(context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -205,7 +192,7 @@ async def job_event_reminder_30m(context: ContextTypes.DEFAULT_TYPE) -> None:
             """
             SELECT e.id, e.title, e.description, e.event_time
             FROM events e
-            WHERE e.event_time > NOW()
+            WHERE e.status='Scheduled' AND e.event_time > NOW()
               AND e.event_time <= NOW() + INTERVAL '30 minutes'
               AND NOT EXISTS (
                   SELECT 1
@@ -279,22 +266,15 @@ async def job_daily_briefing(context: ContextTypes.DEFAULT_TYPE) -> None:
 
 async def build_database_backup_buffer(conn) -> tuple[io.BytesIO, str, int]:
     tables = [
-        "roles",
-        "users",
-        "memberships",
-        "warnings",
-        "filter_categories",
-        "forbidden_words",
-        "filter_exemptions",
-        "events",
-        "characters",
-        "faceclaims",
-        "announcements",
-        "bot_settings",
+        "roles", "users", "memberships", "warnings", "moderation_logs",
+        "reports", "filter_categories", "forbidden_words", "filter_exemptions",
+        "filter_logs", "events", "attendance", "characters", "faceclaims",
+        "rp_scenes", "announcements", "notifications", "bot_settings",
+        "moderation_operations","rp_scene_participants","member_feedback",
     ]
     snapshot: dict[str, list[dict]] = {}
     for tbl in tables:
-        rows = await conn.fetch(f"SELECT * FROM {tbl} ORDER BY 1 ASC")
+        rows = await conn.fetch("SELECT id,chat_id,title,started_by,status,started_at,ended_at FROM rp_scenes ORDER BY 1 ASC" if tbl=="rp_scenes" else f"SELECT * FROM {tbl} ORDER BY 1 ASC")
         snapshot[tbl] = [dict(r) for r in rows]
 
     raw_json = json.dumps(snapshot, indent=2, default=str, ensure_ascii=False)
@@ -321,8 +301,7 @@ async def job_weekly_maintenance_and_backup(context: ContextTypes.DEFAULT_TYPE) 
             WHERE m.user_id = u.id
               AND m.status = 'Active'
               AND r.hierarchy_level = 6
-              AND u.message_count = 0
-              AND u.joined_at <= NOW() - ($1 || ' days')::INTERVAL
+              AND u.last_active <= NOW() - ($1 || ' days')::INTERVAL
             RETURNING u.member_code, u.display_name
             """,
             str(days_limit),
@@ -373,9 +352,16 @@ async def job_weekly_maintenance_and_backup(context: ContextTypes.DEFAULT_TYPE) 
 
 
 async def global_error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
-    logger.error("Unhandled exception pada update:", exc_info=context.error)
-    tb_lines = traceback.format_exception(None, context.error, context.error.__traceback__)
-    short_tb = html.escape("".join(tb_lines[-3:])[:800])
+    logger.error("Unhandled update: %s", type(context.error).__name__)
+    short_tb = html.escape(type(context.error).__name__)
+    if isinstance(update,Update):
+        try:
+            if update.callback_query:
+                await update.callback_query.answer("Aksi belum selesai. Buka ulang panel atau hubungi staff.",show_alert=True)
+            elif update.message and update.effective_chat and update.effective_chat.type=="private":
+                await update.message.reply_text("Aksi belum selesai. Cek status sebelum mencoba lagi.")
+        except Exception:
+            pass
 
     try:
         await context.bot.send_message(
@@ -398,26 +384,23 @@ async def ping_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         )
 
 
-async def _sync_owner_cofounder_role() -> None:
-    if db.POOL is None:
-        return
+async def reconcile_restrictions(context):
+    from bot.moderation_service import sync_actual_state
+    if db.POOL is None:return
     async with db.POOL.acquire() as conn:
-        await conn.execute(
-            """
-            UPDATE users
-            SET role_id = (SELECT id FROM roles WHERE name = 'Co-Founder')
-            WHERE telegram_id = $1
-            """,
-            settings.owner_id,
-        )
+        rows=await conn.fetch("""SELECT u.telegram_id FROM users u JOIN memberships m ON m.user_id=u.id
+            WHERE m.status IN ('Restricted','Banned') ORDER BY m.updated_at LIMIT 100""")
+    for row in rows:
+        try:await sync_actual_state(context.bot,row["telegram_id"],settings.main_group_id)
+        except Exception:continue
 
 
 async def on_startup(application) -> None:
     await db.init_db()
-    await _sync_owner_cofounder_role()
     tz = ZoneInfo(settings.timezone)
 
     if application.job_queue is not None:
+        application.job_queue.run_repeating(reconcile_restrictions,interval=300,first=20,name="restriction_reconcile")
         application.job_queue.run_repeating(
             job_event_reminder_30m,
             interval=60,
@@ -445,10 +428,11 @@ def main() -> None:
         ApplicationBuilder()
         .token(settings.bot_token)
         .post_init(on_startup)
+        .post_shutdown(lambda app: db.close_db())
         .build()
     )
 
-    app.add_handler(MessageHandler(filters.ALL, enforce_allowed_groups), group=-1)
+    app.add_handler(TypeHandler(Update, enforce_allowed_groups), group=-1)
 
     # 01. MEMBER MANAGEMENT
     app.add_handler(CommandHandler("start", member.start_cmd))
@@ -542,6 +526,8 @@ def main() -> None:
     app.add_handler(CommandHandler("relationship", roleplay.relationship_cmd))
     app.add_handler(CommandHandler("startscene", roleplay.startscene_cmd))
     app.add_handler(CommandHandler("endscene", roleplay.endscene_cmd))
+    app.add_handler(CommandHandler("joinscene", roleplay.joinscene_cmd))
+    app.add_handler(CommandHandler("leavescene", roleplay.leavescene_cmd))
     app.add_handler(CommandHandler("archive", roleplay.archive_cmd))
 
     # 07. NOTIFICATION SYSTEM & VERIFICATION GATE
@@ -590,7 +576,7 @@ def main() -> None:
     logger.info("Memulai polling %s...", settings.circle_name)
     app.run_polling(
         allowed_updates=Update.ALL_TYPES,
-        drop_pending_updates=True,
+        drop_pending_updates=False,
     )
 
 

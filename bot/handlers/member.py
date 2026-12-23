@@ -3,6 +3,7 @@ from telegram import Update
 from telegram.ext import ContextTypes
 from bot import database as db
 from bot.config import settings
+from bot.lifecycle import ensure_registered,present
 from bot.handlers.member_callbacks import fetch_telegram_avatar_bytes, member_home_keyboard
 from bot.utils.card_generator import generate_member_card
 from bot.utils.permissions import (
@@ -18,7 +19,28 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
 
     user = update.effective_user
+    if update.effective_chat.type != "private":
+        me = await context.bot.get_me()
+        from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+        await update.message.reply_text("Buka menu Ruthless di chat pribadi.",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Buka Ruthless",url=f"https://t.me/{me.username}?start=hub")]]))
+        return
     raw_rec = await get_member_record(user.id)
+    if raw_rec and user.id!=settings.owner_id and (raw_rec["role_name"]!="Founder"):
+        try:
+            actual=await context.bot.get_chat_member(settings.main_group_id,user.id)
+            if actual.status=="creator":
+                await ensure_registered(user,activate=True,telegram_status="creator")
+                raw_rec=await get_member_record(user.id)
+        except Exception:pass
+    if not raw_rec:
+        try:
+            actual=await context.bot.get_chat_member(settings.main_group_id,user.id)
+            if (present(actual) and actual.status!="restricted") or is_owner(user.id):
+                await ensure_registered(user,activate=True,telegram_status=actual.status)
+                raw_rec=await get_member_record(user.id)
+        except Exception:
+            pass
 
     if not raw_rec:
         await update.message.reply_text(
@@ -31,114 +53,51 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
 
     rec = dict(raw_rec)
+    if rec.get("status") == "Banned" and not is_owner(user.id):
+        await update.message.reply_text("Akun dibatasi. Hubungi staff untuk review.")
+        return
+    context.user_data.pop("mem_awaiting",None)
+    context.user_data.pop("admin_awaiting",None)
     sent = await update.message.reply_text(
-        f"<b>{settings.circle_name} • MEMBER HUB</b>\n\n"
+        f"<b>{settings.circle_name}</b>\n"
         f"• ID: <code>{rec.get('member_code')}</code>\n"
         f"• Nama: <b>{html.escape(rec.get('display_name') or user.full_name)}</b>\n"
         f"• Role: <b>{html.escape(rec.get('role_name') or 'Member')}</b>\n\n"
         "Pilih menu cepat di bawah ini atau ketik <code>/help</code> untuk daftar perintah:",
-        reply_markup=member_home_keyboard(),
+        reply_markup=member_home_keyboard(rec),
         parse_mode="HTML",
     )
     context.user_data["ui_panel_msg_id"] = sent.message_id
     context.user_data["ui_panel_chat_id"] = sent.chat_id
 
 
-async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not update.message:
-        return
-
-    text = (
-        f"<b>{settings.circle_name} • PANDUAN PERINTAH</b>\n\n"
-        "<b>1. Identitas &amp; Profil</b>\n"
-        "• <code>/register</code> Mendaftar sebagai anggota resmi circle\n"
-        "• <code>/start</code> Membuka menu tombol interaktif\n"
-        "• <code>/profile</code> Melihat kartu biodata dan statistik akun\n"
-        "• <code>/card</code> Mencetak gambar VIP Membership Card\n"
-        "• <code>/setname [Nama]</code> Mengubah nama tampilan profil\n"
-        "• <code>/setbio [Bio]</code> Mengubah bio singkat profil\n"
-        "• <code>/member</code> Melihat daftar anggota terdaftar\n"
-        "• <code>/whois [@user/ID]</code> Mengecek identitas anggota lain\n"
-        "• <code>/id</code> Menampilkan Telegram ID dan Member ID\n\n"
-        "<b>2. Aktivitas &amp; Sosial</b>\n"
-        "• <code>/rules</code> Membaca peraturan resmi circle\n"
-        "• <code>/staff</code> Melihat jajaran pengurus aktif\n"
-        "• <code>/events</code> Melihat jadwal agenda mendatang\n"
-        "• <code>/attendance [ID]</code> Konfirmasi kehadiran event\n"
-        "• <code>/rank</code> &amp; <code>/top</code> Mengecek peringkat keaktifan\n"
-        "• <code>/daily</code>, <code>/quote</code>, <code>/truth</code>, <code>/dare</code> Interaksi harian\n"
-        "• <code>/confess [Pesan]</code> Mengirim pesan anonim ke grup\n"
-        "• <code>/suggest [Ide]</code> &amp; <code>/complaint [Keluhan]</code> Lapor ke pengurus\n\n"
-        "<b>3. Roleplay &amp; Karakter</b>\n"
-        "• <code>/character Nama | Bio</code> Mengatur profil karakter RP\n"
-        "• <code>/mycharacter</code> Melihat detail karakter milikmu\n"
-        "• <code>/claim [Nama FC]</code> Mengunci Face Claim eksklusif\n"
-        "• <code>/claims</code> Melihat daftar Face Claim yang sudah dipakai\n"
-        "• <code>/plot</code>, <code>/looking</code>, <code>/starter</code> Mencari partner RP\n"
-        "• <code>/startscene</code> &amp; <code>/endscene</code> Merekam arsip adegan RP\n\n"
-        "<b>4. Panel Khusus Pengurus</b>\n"
-        "• <code>/dashboard</code> Membuka panel kontrol admin dan moderator"
-    )
-    await update.message.reply_text(text, parse_mode="HTML")
+async def help_cmd(update,context):
+    if not update.message:return
+    me=await context.bot.get_me()
+    from telegram import InlineKeyboardButton,InlineKeyboardMarkup
+    await update.message.reply_text("Ruthless membantu identitas, agenda, roleplay dan bantuan circle. Buka menu untuk memilih aktivitas; staff dapat memakai /dashboard. Untuk tindakan moderasi cepat, reply pesan target dengan /warn, /mute atau /unmute sesuai hak.",
+        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Buka menu",url=f"https://t.me/{me.username}?start=hub")]]))
 
 
 async def register_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.message or not update.effective_user or db.POOL is None:
         return
-
-    user = update.effective_user
-    existing = await get_member_record(user.id)
+    user=update.effective_user
+    existing=await get_member_record(user.id)
     if existing:
-        rec = dict(existing)
-        await update.message.reply_text(
-            f"Kamu sudah terdaftar dengan ID <code>{rec.get('member_code')}</code> "
-            f"(<b>{html.escape(rec.get('display_name') or user.full_name)}</b>).",
-            parse_mode="HTML",
-        )
+        await update.message.reply_text(f"Member ID kamu: {existing['member_code']}. Buka /start untuk menu.")
         return
-
-    default_role_name = "Co-Founder" if is_owner(user.id) else "Member"
-    display_name = (user.full_name or user.first_name or "Member")[:64]
-
-    async with db.POOL.acquire() as conn:
-        async with conn.transaction():
-            role_id = await conn.fetchval(
-                "SELECT id FROM roles WHERE name = $1",
-                default_role_name,
-            )
-            if not role_id:
-                role_id = await conn.fetchval("SELECT id FROM roles ORDER BY hierarchy_level DESC LIMIT 1")
-
-            new_user_id = await conn.fetchval(
-                """
-                INSERT INTO users (telegram_id, username, display_name, role_id)
-                VALUES ($1, $2, $3, $4)
-                RETURNING id
-                """,
-                user.id,
-                user.username,
-                display_name,
-                role_id,
-            )
-            member_code = f"{settings.member_id_prefix}-{new_user_id:04d}"
-            await conn.execute(
-                "UPDATE users SET member_code = $1 WHERE id = $2",
-                member_code,
-                new_user_id,
-            )
-            await conn.execute(
-                "INSERT INTO memberships (user_id, status) VALUES ($1, 'Active')",
-                new_user_id,
-            )
-
-    await update.message.reply_text(
-        f"<b>✅ REGISTRASI BERHASIL</b>\n\n"
-        f"• Member ID: <code>{member_code}</code>\n"
-        f"• Nama: <b>{html.escape(display_name)}</b>\n"
-        f"• Jabatan: <b>{default_role_name}</b>\n\n"
-        "Ketik <code>/card</code> untuk melihat VIP Card atau <code>/start</code> untuk membuka menu.",
-        parse_mode="HTML",
-    )
+    if not is_owner(user.id):
+        try:
+            actual=await context.bot.get_chat_member(settings.main_group_id,user.id)
+        except Exception:
+            await update.message.reply_text("Keanggotaan belum bisa dicek. Hubungi staff.")
+            return
+        if not present(actual) or actual.status=="restricted":
+            await update.message.reply_text("Masuk grup utama dan selesaikan verifikasi dahulu.")
+            return
+    code,_=await ensure_registered(user,activate=True,telegram_status=actual.status if not is_owner(user.id) else None)
+    await update.message.reply_text(f"Terdaftar · {code}. Buka /start untuk menu.")
 
 
 @require_member

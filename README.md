@@ -1,1 +1,24 @@
-# ruthless-bot
+# RUTHLESS
+Circle RP Telegram · Compact Foundation V1
+
+## Untuk anggota
+- Member baru: masuk grup, tekan **Verifikasi & masuk**. Member ID otomatis dibuat.
+- Member lama: buka PM bot, tekan Start. Jika benar masih anggota grup dan tidak dibatasi, ID otomatis dibuat. ID/profil lama tidak diganti.
+- PM: Profil, Circle, Roleplay, Bantuan; Staff panel hanya tampil sesuai role.
+- RP recording: /startscene [judul] di grup; peserta lain /joinscene jika setuju transcript dibagikan ke chat itu, /leavescene berhenti merekam, host /endscene.
+
+## Untuk staff
+- /dashboard di PM. Moderasi → Anggota → pilih target → Warn/Mute/Unmute/Ban sesuai hak dan konfirmasi. Sanksi aktual harus berhasil di Telegram; kegagalan API tidak dianggap sukses. Bot perlu hak Restrict Members. **Mute/unmute manual hanya OWNER_ID (operator/co-founder) dan native pemilik grup.** Admin/moderator lain tetap bisa warn; filter otomatis memberi review, bukan mute hukuman. Gate verifikasi tetap bisa membatasi sementara sampai verifikasi berhasil.
+- Owner bot (OWNER_ID) adalah operator teknis. Owner grup Telegram = Founder; operator dapat tetap Co-Founder. Founder dan native Telegram creator tidak dapat dimute/didemote lewat bot. Role Founder hanya dapat ditetapkan pada creator grup utama. Operator berhak import, back up, kelola sistem.
+- Anggota → Import ID Telegram (operator saja): paste angka Telegram ID dipisah koma/spasi/baris, maks 50; preview anggota yang terverifikasi; Konfirmasi. Member lama mempertahankan ID. User restricted atau bukan anggota dilewati. Telegram Bot API tidak menyediakan seluruh roster.
+- Anggota → Pendataan grup mengirim tombol PM daftar/cek ID setelah konfirmasi, tidak duplikat member.
+- Bantuan/report privat, case list, log, filter dan konfigurasi; event terjadwal dan RSVP, cancel.
+- Command lama tetap tersedia; slowmode menggunakan pengaturan native Telegram karena API versi ini tidak mendukung perubahan slowmode.
+
+## Runtime & recovery
+- Python 3.12, PostgreSQL, python-telegram-bot 21.7, start python main.py. Config ENV dari .env.example. DATABASE_URL harus menunjuk private PostgreSQL di project Railway yang sama.
+- Railway Railpack; periksa build/start command di dashboard karena config as code lama tidak berlaku untuk beberapa service baru.
+- Migrasi additive menambah 4 tabel (moderation_operations, verification_sessions, rp_scene_participants, member_feedback), kolom baru serta kompatibilitas legacy. Tidak mengosongkan tabel konfigurasi/anggota. Jangan menjalankan dua instance dengan token yang sama.
+- JSON backup di PM operator adalah snapshot data, bukan pengganti pg_dump. Full backup sebelum deploy.
+- Sebelum restart, selesaikan scene lama yang sedang direkam (kode lama menyimpan di RAM) dan form yang masih aktif. Tombol gate lama perlu review staff jika user masih terkunci.
+- Run offline tests: python -m unittest discover -s tests -v (deps installed). Tests use dummy credentials; no real Telegram or DB.

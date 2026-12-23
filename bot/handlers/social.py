@@ -149,11 +149,9 @@ async def confess_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         )
         return
 
-    if update.effective_chat and update.effective_chat.type != "private":
-        try:
-            await update.message.delete()
-        except Exception:
-            pass
+    if update.effective_chat.type != "private":
+        await update.message.reply_text("Confess hanya lewat PM. Staff dapat mengetahui identitas pengirim.")
+        return
 
     member = context.user_data["member"]
     await context.bot.send_message(

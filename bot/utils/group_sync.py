@@ -16,6 +16,16 @@ async def sync_telegram_group_admin(
 
     chat_id = settings.main_group_id
     try:
+        me=await context.bot.get_me()
+        bot_member=await context.bot.get_chat_member(chat_id,me.id)
+        if bot_member.status!="administrator" or not getattr(bot_member,"can_promote_members",False):
+            return False,"Bot belum punya hak Promote Members di grup."
+        actual=await context.bot.get_chat_member(chat_id,target_tg_id)
+        if actual.status=="creator":
+            return (role_name=="Founder","Pemilik grup Telegram; tidak perlu di-promote.")
+
+        if role_name == "Member" and actual.status!="administrator":
+            return True,"Target bukan admin Telegram."
         if role_name == "Member":
             await context.bot.promote_chat_member(
                 chat_id=chat_id,
@@ -29,7 +39,8 @@ async def sync_telegram_group_admin(
                 can_invite_users=False,
                 can_pin_messages=False,
             )
-            return True, "Status Admin bawaan grup dicabut (Member)."
+            after=await context.bot.get_chat_member(chat_id,target_tg_id)
+            return (after.status!="administrator","Hak admin dicabut." if after.status!="administrator" else "Telegram masih menampilkan admin.")
 
         if role_name in ("Founder", "Co-Founder"):
             await context.bot.promote_chat_member(
@@ -80,7 +91,8 @@ async def sync_telegram_group_admin(
         except Exception:
             pass
 
-        return True, f"Dipromosikan sebagai Admin Telegram ({role_name})."
+        after=await context.bot.get_chat_member(chat_id,target_tg_id)
+        return (after.status=="administrator",f"Admin Telegram: {role_name}" if after.status=="administrator" else "Telegram belum mengonfirmasi perubahan.")
 
     except Exception as exc:
-        return False, f"Role bot tersimpan, namun gagal promote grup ({exc})."
+        return False, "Role internal tersimpan, tetapi Telegram menolak perubahan hak admin."

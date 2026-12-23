@@ -38,11 +38,6 @@ async def smart_render(
         except Exception:
             pass
 
-    try:
-        await msg.delete()
-    except Exception:
-        pass
-
     sent = await context.bot.send_message(
         chat_id=chat_id,
         text=text,
@@ -51,6 +46,10 @@ async def smart_render(
     )
     context.user_data["ui_panel_msg_id"] = sent.message_id
     context.user_data["ui_panel_chat_id"] = sent.chat_id
+    try:
+        await msg.delete()
+    except Exception:
+        pass
     return sent
 
 
@@ -64,7 +63,7 @@ async def edit_tracked_panel(
     panel_chat_id = context.user_data.get("ui_panel_chat_id")
     panel_msg_id = context.user_data.get("ui_panel_msg_id")
 
-    if panel_chat_id and panel_msg_id:
+    if panel_chat_id == fallback_message.chat_id and panel_msg_id:
         try:
             await context.bot.edit_message_text(
                 chat_id=panel_chat_id,

@@ -10,7 +10,7 @@ from bot.config import settings
 from bot.handlers.dashboard import get_dynamic_setting
 from bot.utils.permissions import get_member_record, is_owner, log_moderation_action
 
-_FLOOD_BUCKETS: dict[int, deque[float]] = defaultdict(deque)
+_FLOOD_BUCKETS: dict[tuple[int,int], deque[float]] = defaultdict(deque)
 _LINK_REGEX = re.compile(r"(https?://|t\.me/|telegram\.me/|www\.)", re.IGNORECASE)
 
 
@@ -43,7 +43,11 @@ async def monitor_group_messages(update: Update, context: ContextTypes.DEFAULT_T
 
     # 1. Anti-Flood Guard
     now_mono = time.monotonic()
-    bucket = _FLOOD_BUCKETS[tg_user.id]
+    if len(_FLOOD_BUCKETS)>2000:
+        for key,q in list(_FLOOD_BUCKETS.items()):
+            if not q or now_mono-q[-1]>settings.anti_flood_window_sec:
+                _FLOOD_BUCKETS.pop(key,None)
+    bucket = _FLOOD_BUCKETS[(update.effective_chat.id,tg_user.id)]
     bucket.append(now_mono)
     while bucket and (now_mono - bucket[0]) > settings.anti_flood_window_sec:
         bucket.popleft()
@@ -52,25 +56,15 @@ async def monitor_group_messages(update: Update, context: ContextTypes.DEFAULT_T
         bucket.clear()
         try:
             await update.message.delete()
-            until = datetime.now(timezone.utc) + timedelta(minutes=5)
-            await context.bot.restrict_chat_member(
-                chat_id=update.effective_chat.id,
-                user_id=tg_user.id,
-                permissions=ChatPermissions(can_send_messages=False),
-                until_date=until,
-            )
-            await update.effective_chat.send_message(
-                f"<b>{settings.circle_name} • ANTI-FLOOD</b>\n"
-                f"{tg_user.mention_html()} dibatasi 5 menit karena spam beruntun.",
-                parse_mode="HTML",
-            )
         except Exception:
             pass
+        await update.effective_chat.send_message(f"{tg_user.mention_html()} · jangan spam. Staff dapat meninjau.",parse_mode="HTML")
+        await log_moderation_action(context,tg_user,"FILTER_FLOOD_REVIEW",tg_user.id,"Anti-flood; mute manual oleh operator/owner")
         return
 
     async with db.POOL.acquire() as conn:
         exempt = await conn.fetchval(
-            "SELECT 1 FROM filter_exemptions WHERE chat_id = $1",
+            "SELECT 1 FROM filter_exemptions WHERE target_type = 'chat' AND target_id = $1",
             update.effective_chat.id,
         )
         if exempt:
@@ -80,6 +74,7 @@ async def monitor_group_messages(update: Update, context: ContextTypes.DEFAULT_T
         anti_link_on = (await get_dynamic_setting(conn, "anti_link")) == "on"
         auto_delete_on = (await get_dynamic_setting(conn, "filter_auto_delete")) == "on"
         min_level = int(await get_dynamic_setting(conn, "filter_min_level") or "1")
+        notify = (await get_dynamic_setting(conn,"filter_notify_admin"))=="on"
 
         # 2. Anti-Link Guard
         if anti_link_on and _LINK_REGEX.search(text_content):
@@ -100,7 +95,7 @@ async def monitor_group_messages(update: Update, context: ContextTypes.DEFAULT_T
 
         # 3. Forbidden Words Detection
         words_rows = await conn.fetch(
-            "SELECT word, severity_level FROM forbidden_words WHERE severity_level >= $1",
+            "SELECT word, level FROM forbidden_words WHERE level >= $1",
             min_level,
         )
 
@@ -110,9 +105,9 @@ async def monitor_group_messages(update: Update, context: ContextTypes.DEFAULT_T
     for row in words_rows:
         pattern = rf"\b{re.escape(row['word'])}\b"
         if re.search(pattern, lowered):
-            if row["severity_level"] > matched_level:
+            if row["level"] > matched_level:
                 matched_word = row["word"]
-                matched_level = row["severity_level"]
+                matched_level = row["level"]
 
     if not matched_word:
         return
@@ -136,26 +131,13 @@ async def monitor_group_messages(update: Update, context: ContextTypes.DEFAULT_T
                 f"Kata terlarang terdeteksi (Level {matched_level})",
             )
 
-    if matched_level == 4:
-        until = datetime.now(timezone.utc) + timedelta(minutes=settings.default_mute_minutes)
-        try:
-            await context.bot.restrict_chat_member(
-                chat_id=update.effective_chat.id,
-                user_id=tg_user.id,
-                permissions=ChatPermissions(can_send_messages=False),
-                until_date=until,
-            )
-        except Exception:
-            pass
-
-    if matched_level >= 3:
-        await log_moderation_action(
-            context,
-            tg_user,
-            f"FILTER_LVL_{matched_level}",
-            target_tg_id=tg_user.id,
-            details=f"Kata terdeteksi: '{html.escape(matched_word)}'",
-        )
+    # Level 4 remains logged for review; only operator/native owner may mute manually.
+    async with db.POOL.acquire() as conn:
+        await conn.execute("""INSERT INTO filter_logs(chat_id,user_id,word,action_taken)
+            VALUES($1,$2,$3,$4)""",update.effective_chat.id,tg_user.id,matched_word,f"Level {matched_level}")
+    if matched_level >= 3 and notify:
+        await log_moderation_action(context,tg_user,f"FILTER_LVL_{matched_level}",tg_user.id,
+            f"Kata terdeteksi: {matched_word}")
 
     await update.effective_chat.send_message(
         f"<b>{settings.circle_name} • CONTENT FILTER (LEVEL {matched_level})</b>\n"

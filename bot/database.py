@@ -282,6 +282,53 @@ async def init_db() -> None:
             """
         )
 
+        # Additive migration: preserve old data and legacy columns.
+        await conn.execute("""
+            ALTER TABLE memberships ADD COLUMN IF NOT EXISTS updated_by BIGINT;
+            ALTER TABLE events ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'Scheduled';
+            CREATE TABLE IF NOT EXISTS member_feedback (
+                id BIGSERIAL PRIMARY KEY, telegram_id BIGINT NOT NULL, kind TEXT NOT NULL,
+                body TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'Open', created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                resolved_by BIGINT, resolved_at TIMESTAMPTZ
+            );
+            CREATE TABLE IF NOT EXISTS rp_scene_participants (
+                scene_id INT REFERENCES rp_scenes(id) ON DELETE CASCADE,
+                telegram_id BIGINT NOT NULL, active BOOLEAN NOT NULL DEFAULT TRUE,
+                PRIMARY KEY(scene_id,telegram_id)
+            );
+            CREATE TABLE IF NOT EXISTS moderation_operations (
+                id BIGSERIAL PRIMARY KEY, chat_id BIGINT NOT NULL, telegram_id BIGINT NOT NULL,
+                actor_id BIGINT NOT NULL, action TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '',
+                expires_at TIMESTAMPTZ, result TEXT NOT NULL DEFAULT 'pending',
+                actual_status TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), finished_at TIMESTAMPTZ
+            );
+            CREATE INDEX IF NOT EXISTS moderation_operations_target ON moderation_operations(chat_id,telegram_id,id DESC);
+            CREATE TABLE IF NOT EXISTS verification_sessions (
+                chat_id BIGINT NOT NULL, telegram_id BIGINT NOT NULL, nonce TEXT NOT NULL,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), completed_at TIMESTAMPTZ,
+                PRIMARY KEY(chat_id,telegram_id)
+            );
+            DO $mig$ BEGIN
+                IF EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='moderation_logs' AND column_name='actor_telegram_id') THEN
+                    EXECUTE 'UPDATE moderation_logs SET actor_id=COALESCE(actor_id,actor_telegram_id)';
+                    EXECUTE 'ALTER TABLE moderation_logs ALTER COLUMN actor_telegram_id DROP NOT NULL';
+                END IF;
+                IF EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='moderation_logs' AND column_name='target_telegram_id') THEN
+                    EXECUTE 'UPDATE moderation_logs SET target_id=COALESCE(target_id,target_telegram_id)';
+                    EXECUTE 'ALTER TABLE moderation_logs ALTER COLUMN target_telegram_id DROP NOT NULL';
+                END IF;
+                IF NOT EXISTS (SELECT 1 FROM bot_settings WHERE key='migration_r1_legacy_filter') AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='forbidden_words' AND column_name='severity_level') THEN
+                    EXECUTE 'UPDATE forbidden_words SET level=severity_level WHERE severity_level BETWEEN 1 AND 4 AND level=2';
+                    EXECUTE 'ALTER TABLE forbidden_words ALTER COLUMN severity_level DROP NOT NULL';
+                END IF;
+                IF EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='filter_exemptions' AND column_name='chat_id') THEN
+                    EXECUTE 'UPDATE filter_exemptions SET target_type=''chat'', target_id=chat_id WHERE chat_id IS NOT NULL AND target_id=0';
+                    EXECUTE 'ALTER TABLE filter_exemptions ALTER COLUMN chat_id DROP NOT NULL';
+                END IF;
+                INSERT INTO bot_settings(key,value) VALUES('migration_r1_legacy_filter','done') ON CONFLICT(key) DO NOTHING;
+            END $mig$;
+        """)
+
         # Pembuatan UNIQUE INDEX satuan agar aman dan tidak crash saat startup
         unique_indexes = [
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_roles_name_uniq ON roles(name);",
@@ -298,10 +345,7 @@ async def init_db() -> None:
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_bot_settings_key_uniq ON bot_settings(key);",
         ]
         for idx_sql in unique_indexes:
-            try:
-                await conn.execute(idx_sql)
-            except Exception:
-                pass
+            await conn.execute(idx_sql)
 
         for role_name, lvl in DEFAULT_ROLES:
             await conn.execute(

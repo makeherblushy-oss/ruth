@@ -6,6 +6,7 @@ from telegram import Update
 from telegram.ext import ContextTypes
 from bot import database as db
 from bot.config import settings
+from bot.moderation_service import can_target,can_assign
 from bot.handlers.dashboard import DYNAMIC_CONFIG_DEFAULTS, set_dynamic_setting
 from bot.utils.group_sync import sync_telegram_group_admin
 from bot.utils.permissions import (
@@ -41,9 +42,9 @@ async def status_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         t0 = time.monotonic()
         try:
             async with db.POOL.acquire() as conn:
-                await conn.fetchval("SELECT 1")
+                tables = await conn.fetchval("SELECT count(*) FROM information_schema.tables WHERE table_schema='public' AND table_type='BASE TABLE'")
             latency_ms = f"{(time.monotonic() - t0) * 1000:.1f} ms"
-            db_status = "CONNECTED (16 Tables)"
+            db_status = f"CONNECTED ({tables} Tables)"
         except Exception:
             db_status = "ERROR"
 
@@ -118,6 +119,9 @@ async def time_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 @require_role("Head Administrator")
 async def backup_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.effective_user or not is_owner(update.effective_user.id):
+        if update.message: await update.message.reply_text("Backup hanya dapat diakses owner.")
+        return
     from main import build_database_backup_buffer
 
     if not update.message or not update.effective_user or db.POOL is None:
@@ -259,8 +263,17 @@ async def addadmin_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
     actor_lvl = 1 if is_owner(actor.id) else (actor_member["hierarchy_level"] or 6)
     target_new_lvl = ROLE_LEVELS[matched_role]
-    if actor_lvl >= target_new_lvl and not is_owner(actor.id):
+    if not can_assign(actor,actor_member,target,target_new_lvl):
         await update.message.reply_text("Jabatan lu tidak cukup tinggi untuk mengangkat role tersebut.")
+        return
+
+    try:
+        native = await context.bot.get_chat_member(settings.main_group_id,target["telegram_id"])
+    except Exception:
+        await update.message.reply_text("Status Telegram target belum bisa diverifikasi.")
+        return
+    if (matched_role=="Founder") != (native.status=="creator"):
+        await update.message.reply_text("Founder khusus pemilik grup Telegram. Owner grup tidak boleh diturunkan lewat bot.")
         return
 
     async with db.POOL.acquire() as conn:
@@ -270,7 +283,7 @@ async def addadmin_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             target["id"],
         )
 
-    _, sync_note = await sync_telegram_group_admin(context, target["telegram_id"], matched_role)
+    sync_ok, sync_note = await sync_telegram_group_admin(context, target["telegram_id"], matched_role)
 
     await log_moderation_action(
         context,
@@ -283,7 +296,7 @@ async def addadmin_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         f"<b>✅ ADMIN DITAMBAHKAN</b>\n\n"
         f"• Anggota: <code>{target['member_code']}</code> (<b>{html.escape(target['display_name'])}</b>)\n"
         f"• Jabatan Bot: <b>{matched_role}</b>\n"
-        f"• Status Grup: <i>{html.escape(sync_note)}</i>",
+        f"• Status Telegram: <b>{'Sinkron' if sync_ok else 'Belum sinkron'}</b>\n{html.escape(sync_note)}",
         parse_mode="HTML",
     )
 
@@ -323,8 +336,17 @@ async def setrole_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
     actor_lvl = 1 if is_owner(actor.id) else (actor_member["hierarchy_level"] or 6)
     target_new_lvl = ROLE_LEVELS[matched_role]
-    if actor_lvl >= target_new_lvl and not is_owner(actor.id):
+    if not can_assign(actor,actor_member,target,target_new_lvl):
         await update.message.reply_text("Lu tidak bisa menetapkan jabatan yang setara atau lebih tinggi dari jabatan lu.")
+        return
+
+    try:
+        native = await context.bot.get_chat_member(settings.main_group_id,target["telegram_id"])
+    except Exception:
+        await update.message.reply_text("Status Telegram target belum bisa diverifikasi.")
+        return
+    if (matched_role=="Founder") != (native.status=="creator"):
+        await update.message.reply_text("Founder khusus pemilik grup Telegram. Owner grup tidak boleh diturunkan lewat bot.")
         return
 
     async with db.POOL.acquire() as conn:
@@ -334,7 +356,7 @@ async def setrole_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             target["id"],
         )
 
-    _, sync_note = await sync_telegram_group_admin(context, target["telegram_id"], matched_role)
+    sync_ok, sync_note = await sync_telegram_group_admin(context, target["telegram_id"], matched_role)
 
     await log_moderation_action(
         context,
@@ -347,7 +369,7 @@ async def setrole_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         f"<b>✅ JABATAN DIPERBARUI</b>\n\n"
         f"• Anggota: <code>{target['member_code']}</code> (<b>{html.escape(target['display_name'])}</b>)\n"
         f"• Jabatan Bot: <b>{matched_role}</b>\n"
-        f"• Status Grup: <i>{html.escape(sync_note)}</i>",
+        f"• Status Telegram: <b>{'Sinkron' if sync_ok else 'Belum sinkron'}</b>\n{html.escape(sync_note)}",
         parse_mode="HTML",
     )
 
@@ -366,6 +388,10 @@ async def fixprofile_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             f"<code>/fixprofile [{settings.member_id_prefix}-0002] [name|bio] [Isi Baru]</code>",
             parse_mode="HTML",
         )
+        return
+
+    if not can_target(update.effective_user, context.user_data.get("member"), target):
+        await update.message.reply_text("Target tidak dapat diedit menurut izin kamu.")
         return
 
     field = rem_args[0].lower()

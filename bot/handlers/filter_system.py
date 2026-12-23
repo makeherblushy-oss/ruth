@@ -11,7 +11,7 @@ LEVEL_LABELS: dict[int, str] = {
     1: "Mild (Teguran)",
     2: "Moderate (Hapus + Warn)",
     3: "Severe (Hapus + Warn + Log)",
-    4: "Critical (Hapus + Warn + Mute)",
+    4: "Critical (Hapus + Warn + Review)",
 }
 
 
@@ -75,6 +75,8 @@ async def addword_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         return
 
     word = context.args[0].lower().strip()
+    if not word or len(word)>128:
+        await update.message.reply_text("Panjang kata maksimal 128 karakter.");return
     level = 2
     if len(context.args) >= 2 and context.args[1].isdigit():
         level = min(4, max(1, int(context.args[1])))
@@ -82,9 +84,9 @@ async def addword_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     async with db.POOL.acquire() as conn:
         await conn.execute(
             """
-            INSERT INTO forbidden_words (word, severity_level, added_by)
+            INSERT INTO forbidden_words (word, level, added_by)
             VALUES ($1, $2, $3)
-            ON CONFLICT (word) DO UPDATE SET severity_level = EXCLUDED.severity_level
+            ON CONFLICT (word) DO UPDATE SET level = EXCLUDED.level
             """,
             word,
             level,
@@ -120,16 +122,11 @@ async def importwords_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     added = 0
     async with db.POOL.acquire() as conn:
         for w in items[:100]:
-            await conn.execute(
-                """
-                INSERT INTO forbidden_words (word, severity_level, added_by)
-                VALUES ($1, 2, $2)
-                ON CONFLICT (word) DO NOTHING
-                """,
-                w,
-                update.effective_user.id,
-            )
-            added += 1
+            if len(w)>128:continue
+            result=await conn.execute(
+                "INSERT INTO forbidden_words(word,level,added_by) VALUES($1,2,$2) ON CONFLICT(word) DO NOTHING",
+                w,update.effective_user.id)
+            if result!="INSERT 0 0":added+=1
 
     await update.message.reply_text(f"Berhasil memproses <b>{added}</b> kata terlarang ke database.", parse_mode="HTML")
 
@@ -161,7 +158,7 @@ async def wordlist_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
     async with db.POOL.acquire() as conn:
         rows = await conn.fetch(
-            "SELECT word, severity_level FROM forbidden_words ORDER BY severity_level DESC, word ASC LIMIT 60"
+            "SELECT word, level FROM forbidden_words ORDER BY level DESC, word ASC LIMIT 60"
         )
 
     if not rows:
@@ -170,7 +167,7 @@ async def wordlist_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
     grouped: dict[int, list[str]] = {4: [], 3: [], 2: [], 1: []}
     for r in rows:
-        lvl = r["severity_level"] if r["severity_level"] in grouped else 2
+        lvl = r["level"] if r["level"] in grouped else 2
         grouped[lvl].append(f"<code>{html.escape(r['word'])}</code>")
 
     lines = [f"<b>{settings.circle_name} • FORBIDDEN WORDLIST ({len(rows)})</b>\n"]
@@ -220,12 +217,12 @@ async def filterexempt_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -
 
     chat_id = update.effective_chat.id
     async with db.POOL.acquire() as conn:
-        exists = await conn.fetchval("SELECT 1 FROM filter_exemptions WHERE chat_id = $1", chat_id)
+        exists = await conn.fetchval("SELECT 1 FROM filter_exemptions WHERE target_type = 'chat' AND target_id = $1", chat_id)
         if exists:
-            await conn.execute("DELETE FROM filter_exemptions WHERE chat_id = $1", chat_id)
+            await conn.execute("DELETE FROM filter_exemptions WHERE target_type = 'chat' AND target_id = $1", chat_id)
             await update.message.reply_text("Pengecualian filter pada grup ini dicabut.")
         else:
-            await conn.execute("INSERT INTO filter_exemptions (chat_id) VALUES ($1)", chat_id)
+            await conn.execute("INSERT INTO filter_exemptions (target_type,target_id) VALUES ('chat',$1) ON CONFLICT(target_type,target_id) DO NOTHING", chat_id)
             await update.message.reply_text("Grup ini dikecualikan dari deteksi kata terlarang.")
 
 
@@ -237,7 +234,7 @@ async def filterlogs_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     async with db.POOL.acquire() as conn:
         rows = await conn.fetch(
             """
-            SELECT action, target_telegram_id, details, created_at
+            SELECT action, target_id, details, created_at
             FROM moderation_logs
             WHERE action LIKE 'FILTER_%'
             ORDER BY created_at DESC
@@ -252,7 +249,7 @@ async def filterlogs_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     lines = [f"<b>{settings.circle_name} • FILTER VIOLATION LOGS</b>\n"]
     for r in rows:
         ts = r["created_at"].strftime("%d/%m %H:%M")
-        lines.append(f"• [{ts}] <code>{r['target_telegram_id']}</code> — {html.escape((r['details'] or '-')[:65])}")
+        lines.append(f"• [{ts}] <code>{r['target_id']}</code> — {html.escape((r['details'] or '-')[:65])}")
 
     await update.message.reply_text("\n".join(lines), parse_mode="HTML")
 

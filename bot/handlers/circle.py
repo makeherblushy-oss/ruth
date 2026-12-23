@@ -151,7 +151,7 @@ async def broadcast_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             SELECT u.telegram_id
             FROM users u
             LEFT JOIN memberships m ON m.user_id = u.id
-            WHERE COALESCE(m.status, 'Active') != 'Banned'
+            WHERE m.status = 'Active'
             """
         )
 
@@ -222,6 +222,9 @@ async def event_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     actor_rec = context.user_data.get("member")
     creator_db_id = actor_rec["id"] if actor_rec else None
 
+    if event_dt <= datetime.now(tz) or not title or len(title)>128:
+        await update.message.reply_text("Event harus di masa depan; judul maksimal 128 karakter.")
+        return
     async with db.POOL.acquire() as conn:
         ev_id = await conn.fetchval(
             """
@@ -264,7 +267,7 @@ async def events_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
             SELECT e.id, e.title, e.description, e.event_time, COUNT(a.id) AS hadir
             FROM events e
             LEFT JOIN attendance a ON a.event_id = e.id
-            WHERE e.event_time >= NOW() - INTERVAL '2 hours'
+            WHERE e.event_time >= NOW() - INTERVAL '2 hours' AND e.status='Scheduled'
             GROUP BY e.id, e.title, e.description, e.event_time
             ORDER BY e.event_time ASC
             LIMIT 8
@@ -304,7 +307,7 @@ async def attendance_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     member_rec = context.user_data["member"]
 
     async with db.POOL.acquire() as conn:
-        ev = await conn.fetchrow("SELECT id, title FROM events WHERE id = $1", ev_id)
+        ev = await conn.fetchrow("SELECT id, title FROM events WHERE id = $1 AND event_time>=NOW() AND status='Scheduled'", ev_id)
         if not ev:
             await update.message.reply_text(f"Event <b>#{ev_id}</b> tidak ditemukan.", parse_mode="HTML")
             return
@@ -322,7 +325,7 @@ async def attendance_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             return
 
         await conn.execute(
-            "INSERT INTO attendance (event_id, user_id, status) VALUES ($1, $2, 'Present')",
+            "INSERT INTO attendance (event_id, user_id, status) VALUES ($1, $2, 'Present') ON CONFLICT(event_id,user_id) DO NOTHING",
             ev_id,
             member_rec["id"],
         )
@@ -437,22 +440,34 @@ async def suggest_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     if not update.message or not update.effective_user:
         return
 
+    if update.effective_chat.type != "private":
+        await update.message.reply_text("Kirim melalui PM Ruthless supaya isinya tidak terlihat di grup.")
+        return
+
     suggestion = " ".join(context.args).strip()
     if not suggestion:
         await update.message.reply_text("Format: <code>/suggest [Saran atau ide untuk circle]</code>", parse_mode="HTML")
         return
 
+    if len(suggestion)>1000:
+        await update.message.reply_text("Maksimal 1000 karakter.");return
+    async with db.POOL.acquire() as conn:
+        case_id=await conn.fetchval("INSERT INTO member_feedback(telegram_id,kind,body) VALUES($1,$2,$3) RETURNING id",update.effective_user.id,"suggestion",suggestion)
     member_rec = context.user_data["member"]
-    await context.bot.send_message(
-        chat_id=settings.log_group_id,
-        text=(
-            f"<b>{settings.circle_name} • KOTAK SARAN</b>\n\n"
-            f"• Pengirim: <code>{member_rec['member_code']}</code> (<b>{html.escape(member_rec['display_name'])}</b>)\n"
-            f"• Isi Saran:\n<i>{html.escape(suggestion)}</i>"
-        ),
-        parse_mode="HTML",
-    )
-    await update.message.reply_text("Saran kamu telah diteruskan ke jajaran pengurus.")
+    try:
+        await context.bot.send_message(
+            chat_id=settings.log_group_id,
+            text=(
+                f"<b>{settings.circle_name} • KOTAK SARAN</b>\n\n"
+                f"• Pengirim: <code>{member_rec['member_code']}</code> (<b>{html.escape(member_rec['display_name'])}</b>)\n"
+                f"• Isi Saran:\n<i>{html.escape(suggestion)}</i>"
+            ),
+            parse_mode="HTML",
+        )
+    except Exception:
+        pass
+
+    await update.message.reply_text(f"Saran #{case_id} tercatat. Staff dapat meninjaunya di panel.")
 
 
 @require_member
@@ -460,19 +475,31 @@ async def complaint_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     if not update.message or not update.effective_user:
         return
 
+    if update.effective_chat.type != "private":
+        await update.message.reply_text("Kirim melalui PM Ruthless supaya isinya tidak terlihat di grup.")
+        return
+
     complaint_text = " ".join(context.args).strip()
     if not complaint_text:
         await update.message.reply_text("Format: <code>/complaint [Keluhan atau kendala yang dialami]</code>", parse_mode="HTML")
         return
 
+    if len(complaint_text)>1000:
+        await update.message.reply_text("Maksimal 1000 karakter.");return
+    async with db.POOL.acquire() as conn:
+        case_id=await conn.fetchval("INSERT INTO member_feedback(telegram_id,kind,body) VALUES($1,$2,$3) RETURNING id",update.effective_user.id,"complaint",complaint_text)
     member_rec = context.user_data["member"]
-    await context.bot.send_message(
-        chat_id=settings.log_group_id,
-        text=(
-            f"<b>{settings.circle_name} • KELUHAN ANGGOTA</b>\n\n"
-            f"• Pelapor: <code>{member_rec['member_code']}</code> (<b>{html.escape(member_rec['display_name'])}</b>)\n"
-            f"• Detail Keluhan:\n<i>{html.escape(complaint_text)}</i>"
-        ),
-        parse_mode="HTML",
-    )
-    await update.message.reply_text("Keluhan kamu telah dicatat dan diteruskan ke staf secara rahasia.")
+    try:
+        await context.bot.send_message(
+            chat_id=settings.log_group_id,
+            text=(
+                f"<b>{settings.circle_name} • KELUHAN ANGGOTA</b>\n\n"
+                f"• Pelapor: <code>{member_rec['member_code']}</code> (<b>{html.escape(member_rec['display_name'])}</b>)\n"
+                f"• Detail Keluhan:\n<i>{html.escape(complaint_text)}</i>"
+            ),
+            parse_mode="HTML",
+        )
+    except Exception:
+        pass
+
+    await update.message.reply_text(f"Keluhan #{case_id} tercatat. Staff dapat melihat dan meninjaunya di panel.")

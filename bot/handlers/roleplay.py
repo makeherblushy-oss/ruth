@@ -43,8 +43,8 @@ async def character_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     else:
         char_name, char_bio = raw, "-"
 
-    if not char_name or len(char_name) > 80:
-        await update.message.reply_text("Nama karakter maksimal 80 karakter.")
+    if not char_name or len(char_name) > 64:
+        await update.message.reply_text("Nama karakter maksimal 64 karakter.")
         return
 
     member = context.user_data["member"]
@@ -110,39 +110,41 @@ async def claim_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
 
     face_name = " ".join(context.args).strip()
-    if not face_name or len(face_name) > 80:
+    if not face_name or len(face_name) > 64:
         await update.message.reply_text("Format: <code>/claim [Nama Visual / Face Claim]</code>", parse_mode="HTML")
         return
 
     member = context.user_data["member"]
     async with db.POOL.acquire() as conn:
-        taken_by = await conn.fetchrow(
-            """
-            SELECT u.member_code, u.display_name
-            FROM faceclaims f
-            JOIN users u ON f.user_id = u.id
-            WHERE LOWER(f.face_name) = LOWER($1) AND f.user_id != $2
-            """,
-            face_name,
-            member["id"],
-        )
-        if taken_by:
-            await update.message.reply_text(
-                f"Face Claim <b>{html.escape(face_name)}</b> sudah diklaim oleh "
-                f"<code>{taken_by['member_code']}</code> ({html.escape(taken_by['display_name'])}).",
-                parse_mode="HTML",
+        async with conn.transaction():
+            await conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(lower($1),0))",face_name)
+            taken_by = await conn.fetchrow(
+                """
+                SELECT u.member_code, u.display_name
+                FROM faceclaims f
+                JOIN users u ON f.user_id = u.id
+                WHERE LOWER(f.face_name) = LOWER($1) AND f.user_id != $2
+                """,
+                face_name,
+                member["id"],
             )
-            return
+            if taken_by:
+                await update.message.reply_text(
+                    f"Face Claim <b>{html.escape(face_name)}</b> sudah diklaim oleh "
+                    f"<code>{taken_by['member_code']}</code> ({html.escape(taken_by['display_name'])}).",
+                    parse_mode="HTML",
+                )
+                return
 
-        await conn.execute(
-            """
-            INSERT INTO faceclaims (user_id, face_name)
-            VALUES ($1, $2)
-            ON CONFLICT (user_id) DO UPDATE SET face_name = EXCLUDED.face_name
-            """,
-            member["id"],
-            face_name,
-        )
+            await conn.execute(
+                """
+                INSERT INTO faceclaims (user_id, face_name)
+                VALUES ($1, $2)
+                ON CONFLICT (user_id) DO UPDATE SET face_name = EXCLUDED.face_name
+                """,
+                member["id"],
+                face_name,
+            )
 
     await update.message.reply_text(
         f"Face Claim <b>{html.escape(face_name)}</b> berhasil dikunci untuk <code>{member['member_code']}</code>.",
@@ -276,99 +278,77 @@ async def relationship_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -
 
 
 @require_member
-async def startscene_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not update.message or not update.effective_chat:
+async def startscene_cmd(update,context):
+    if not update.message or not update.effective_chat or update.effective_chat.type not in ("group","supergroup"):
+        if update.message: await update.message.reply_text("Scene dimulai di grup RP yang disetujui.")
         return
-
-    chat_id = update.effective_chat.id
-    if chat_id in _ACTIVE_SCENES:
-        await update.message.reply_text("Sesi perekaman RP sudah aktif di chat ini. Gunakan /endscene untuk mengakhiri.")
-        return
-
-    title = " ".join(context.args).strip() or "Untitled RP Session"
-    tz = ZoneInfo(settings.timezone)
-    _ACTIVE_SCENES[chat_id] = {
-        "title": title,
-        "started_at": datetime.now(tz).strftime("%Y-%m-%d %H:%M"),
-        "lines": [],
-    }
-    await update.message.reply_text(
-        f"<b>{settings.circle_name} • SCENE RECORDER STARTED</b>\n\n"
-        f"• Judul Sesi: <b>{html.escape(title)}</b>\n"
-        "Seluruh balasan teks di chat ini akan direkam hingga perintah <code>/endscene</code> dijalankan.",
-        parse_mode="HTML",
-    )
-
+    chat_id=update.effective_chat.id
+    title=(" ".join(context.args).strip() or "Untitled scene")[:128]
+    async with db.POOL.acquire() as conn:
+        async with conn.transaction():
+            await conn.execute("SELECT pg_advisory_xact_lock($1::bigint)",chat_id)
+            active=await conn.fetchval("SELECT id FROM rp_scenes WHERE chat_id=$1 AND status='ACTIVE' ORDER BY id DESC LIMIT 1",chat_id)
+            if active:
+                await update.message.reply_text("Scene sudah aktif. /joinscene untuk ikut.");return
+            sid=await conn.fetchval("""INSERT INTO rp_scenes(chat_id,title,started_by,status,transcript)
+                VALUES($1,$2,$3,'ACTIVE','') RETURNING id""",chat_id,title,update.effective_user.id)
+            await conn.execute("INSERT INTO rp_scene_participants(scene_id,telegram_id) VALUES($1,$2)",sid,update.effective_user.id)
+    await update.message.reply_text(f"Scene · {title}\nHanya pesan peserta yang ikut direkam. /joinscene untuk setuju ikut; /leavescene untuk berhenti merekam. Transcript dikirim di grup ini saat host mengakhiri /endscene.")
 
 @require_member
-async def endscene_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not update.message or not update.effective_chat:
-        return
-
-    chat_id = update.effective_chat.id
-    session = _ACTIVE_SCENES.pop(chat_id, None)
-    if not session:
-        await update.message.reply_text("Tidak ada sesi RP yang sedang direkam di chat ini.")
-        return
-
-    lines = session["lines"]
-    if not lines:
-        await update.message.reply_text("Sesi dihentikan, tetapi belum ada teks RP yang terekam.")
-        return
-
-    header = (
-        f"{settings.circle_name} — RP TRANSCRIPT\n"
-        f"Title: {session['title']}\n"
-        f"Started: {session['started_at']} ({settings.timezone})\n"
-        f"Total Turns: {len(lines)}\n\n"
-    )
-    content = header + "\n\n".join(lines)
-    buf = io.BytesIO(content.encode("utf-8"))
-    safe_name = "".join(c if c.isalnum() else "_" for c in session["title"])[:30] or "scene"
-    buf.name = f"{safe_name}_transcript.txt"
-
-    await update.message.reply_document(
-        document=buf,
-        caption=(
-            f"<b>{settings.circle_name} • SCENE ARCHIVED</b>\n"
-            f"Judul: <b>{html.escape(session['title'])}</b> ({len(lines)} balasan)"
-        ),
-        parse_mode="HTML",
-    )
-
+async def joinscene_cmd(update,context):
+    if not update.message or update.effective_chat.type not in ("group","supergroup"):return
+    async with db.POOL.acquire() as conn:
+        sid=await conn.fetchval("SELECT id FROM rp_scenes WHERE chat_id=$1 AND status='ACTIVE' ORDER BY id DESC LIMIT 1",update.effective_chat.id)
+        if not sid:await update.message.reply_text("Belum ada scene aktif.");return
+        await conn.execute("""INSERT INTO rp_scene_participants(scene_id,telegram_id,active) VALUES($1,$2,true)
+            ON CONFLICT(scene_id,telegram_id) DO UPDATE SET active=true""",sid,update.effective_user.id)
+    await update.message.reply_text("Kamu ikut scene. Pesan berikut direkam dan transcript dibagikan ke grup ini. /leavescene untuk berhenti.")
 
 @require_member
-async def archive_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not update.message or not update.effective_chat:
-        return
+async def leavescene_cmd(update,context):
+    if not update.message or update.effective_chat.type not in ("group","supergroup"):return
+    async with db.POOL.acquire() as conn:
+        await conn.execute("""UPDATE rp_scene_participants p SET active=false FROM rp_scenes s
+            WHERE p.scene_id=s.id AND s.chat_id=$1 AND s.status='ACTIVE' AND p.telegram_id=$2""",update.effective_chat.id,update.effective_user.id)
+    await update.message.reply_text("Pesan berikutnya tidak direkam.")
 
-    session = _ACTIVE_SCENES.get(update.effective_chat.id)
-    if not session:
-        await update.message.reply_text("Tidak ada sesi aktif. Mulai perekaman dengan <code>/startscene [Judul]</code>.", parse_mode="HTML")
-        return
+@require_member
+async def endscene_cmd(update,context):
+    if not update.message or update.effective_chat.type not in ("group","supergroup"):return
+    chat_id=update.effective_chat.id
+    async with db.POOL.acquire() as conn:
+        session=await conn.fetchrow("SELECT * FROM rp_scenes WHERE chat_id=$1 AND status IN ('ACTIVE','READY') ORDER BY id DESC LIMIT 1",chat_id)
+        if not session:await update.message.reply_text("Tidak ada scene aktif.");return
+        rec=context.user_data["member"]
+        if session["started_by"]!=update.effective_user.id and (rec["hierarchy_level"] or 6)>4:
+            await update.message.reply_text("Hanya host atau admin yang bisa mengakhiri scene.");return
+        await conn.execute("UPDATE rp_scenes SET status='READY',ended_at=NOW() WHERE id=$1",session["id"])
+    if session["transcript"]:
+        buf=io.BytesIO(session["transcript"].encode());buf.name=f"scene_{session['id']}.txt"
+        try:await update.message.reply_document(buf,caption=f"Scene {session['title']}")
+        except Exception:
+            await update.message.reply_text("Ekspor belum terkirim. Data tetap tersimpan, ulangi /endscene.");return
+    else:await update.message.reply_text("Scene berakhir tanpa pesan terekam.")
+    async with db.POOL.acquire() as conn:
+        await conn.execute("UPDATE rp_scenes SET status='CLOSED',transcript='' WHERE id=$1",session["id"])
 
-    await update.message.reply_text(
-        f"Sesi <b>{html.escape(session['title'])}</b> sedang berjalan ({len(session['lines'])} balasan terekam).",
-        parse_mode="HTML",
-    )
+@require_member
+async def archive_cmd(update,context):
+    if not update.message:return
+    async with db.POOL.acquire() as conn:
+        row=await conn.fetchrow("SELECT title,status FROM rp_scenes WHERE chat_id=$1 AND status IN ('ACTIVE','READY') ORDER BY id DESC LIMIT 1",update.effective_chat.id)
+    await update.message.reply_text(f"Scene: {row['title']} · {row['status']}" if row else "Tidak ada scene aktif.")
 
-
-async def record_rp_scene_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not update.message or not update.effective_chat or not update.effective_user:
-        return
-
-    session = _ACTIVE_SCENES.get(update.effective_chat.id)
-    if not session:
-        return
-
-    text = (update.message.text or update.message.caption or "").strip()
-    if not text:
-        return
-
-    rec = await get_member_record(update.effective_user.id)
-    sender_label = (
-        f"[{rec['member_code']}] {rec['display_name']}"
-        if rec
-        else update.effective_user.full_name
-    )
-    session["lines"].append(f"{sender_label}:\n{text}")
+async def record_rp_scene_message(update,context):
+    if not update.message or not update.effective_user or not update.effective_chat or update.effective_chat.type not in ("group","supergroup") or db.POOL is None:return
+    body=(update.message.text or update.message.caption or "").strip()
+    if not body or update.effective_user.is_bot:return
+    rec=await get_member_record(update.effective_user.id)
+    if not rec or rec["status"]!="Active":return
+    line=f"{rec['member_code']} · {rec['display_name']}: {body[:2000]}\n"
+    async with db.POOL.acquire() as conn:
+        await conn.execute("""UPDATE rp_scenes s SET transcript=LEFT(COALESCE(s.transcript,'') || $1,100000)
+            FROM rp_scene_participants p WHERE p.scene_id=s.id AND s.status='ACTIVE'
+            AND s.chat_id=$2 AND p.telegram_id=$3 AND p.active=true AND length(COALESCE(s.transcript,''))<100000""",
+            line,update.effective_chat.id,update.effective_user.id)

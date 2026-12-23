@@ -4,6 +4,7 @@ from telegram import ChatPermissions, Update
 from telegram.ext import ContextTypes
 from bot import database as db
 from bot.config import settings
+from bot.moderation_service import can_target,change_restriction,target_chat,can_manage_mute
 from bot.utils.permissions import (
     is_owner,
     log_moderation_action,
@@ -15,11 +16,11 @@ from bot.utils.permissions import (
 
 def _can_moderate(actor_tg_id: int, actor_level: int, target_record) -> bool:
     if is_owner(actor_tg_id):
-        return not is_owner(target_record["telegram_id"])
+        return not is_owner(target_record["telegram_id"]) and (target_record["hierarchy_level"] or 6)>2
     if is_owner(target_record["telegram_id"]):
         return False
     target_level = target_record["hierarchy_level"] or 6
-    return actor_level < target_level
+    return (actor_level or 6) < target_level
 
 
 def _parse_duration_minutes(token: str | None, default_min: int) -> tuple[int, bool]:
@@ -147,6 +148,10 @@ async def unwarn_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         )
         return
 
+    if not can_target(update.effective_user,context.user_data.get("member"),target):
+        await update.message.reply_text("Akses ditolak untuk target ini.")
+        return
+
     async with db.POOL.acquire() as conn:
         last_warn_id = await conn.fetchval(
             """
@@ -174,230 +179,56 @@ async def unwarn_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     )
 
 
-@require_role("Moderator")
-async def mute_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+async def _sanction_command(update,context,action):
     if not update.message or not update.effective_user or db.POOL is None:
         return
-
-    actor = update.effective_user
-    actor_member = context.user_data["member"]
-    target = await resolve_target_member(update, context.args)
+    actor=update.effective_user
+    target=await resolve_target_member(update,context.args)
     if not target:
-        await update.message.reply_text(
-            f"Format: <code>/mute [@user/{settings.member_id_prefix}-0002] [durasi: 30m/2h/1d] [alasan]</code>",
-            parse_mode="HTML",
-        )
+        await update.message.reply_text(f"Pilih anggota dengan reply pesan atau /{action} @username / Member ID.")
         return
-
-    if not _can_moderate(actor.id, actor_member["hierarchy_level"], target):
-        await update.message.reply_text("Tidak dapat me-mute jabatan yang setara atau lebih tinggi.")
+    required=4 if action in ("ban","unban","kick") else 5
+    actor_record=context.user_data.get("member")
+    if action in ("mute","unmute"):
+        if not await can_manage_mute(context.bot,actor.id):
+            await update.message.reply_text("Mute dan unmute khusus operator bot dan pemilik grup.")
+            return
+        if actor.id!=settings.owner_id:actor_record={**(actor_record or {}),"hierarchy_level":1}
+    if not can_target(actor,actor_record,target,min_level=required):
+        await update.message.reply_text("Akses ditolak untuk target ini.")
         return
-
-    rem_args = context.args if update.message.reply_to_message else context.args[1:]
-    minutes, consumed = _parse_duration_minutes(rem_args[0] if rem_args else None, settings.default_mute_minutes)
-    reason = " ".join(rem_args[1:] if consumed else rem_args).strip() or "Pembatasan komunikasi sementara."
-    until = datetime.now(timezone.utc) + timedelta(minutes=minutes)
-
-    try:
-        await context.bot.restrict_chat_member(
-            chat_id=settings.main_group_id,
-            user_id=target["telegram_id"],
-            permissions=ChatPermissions(can_send_messages=False),
-            until_date=until,
-        )
-    except Exception as exc:
-        await update.message.reply_text(f"Gagal membatasi user di grup: {html.escape(str(exc))}", parse_mode="HTML")
-        return
-
-    async with db.POOL.acquire() as conn:
-        await conn.execute(
-            "UPDATE memberships SET status = 'Restricted', updated_by = $1, updated_at = NOW() WHERE user_id = $2",
-            actor.id,
-            target["id"],
-        )
-
-    await log_moderation_action(
-        context,
-        actor,
-        "MEMBER_MUTED",
-        target_tg_id=target["telegram_id"],
-        details=f"{target['member_code']} ({minutes}m) | {reason}",
-    )
-    await update.message.reply_text(
-        f"<b>{settings.circle_name} • MEMBER MUTED</b>\n\n"
-        f"• Target: <code>{target['member_code']}</code> (<b>{html.escape(target['display_name'])}</b>)\n"
-        f"• Durasi: <b>{minutes} menit</b>\n"
-        f"• Alasan: {html.escape(reason)}",
-        parse_mode="HTML",
-    )
+    tail=context.args if update.message.reply_to_message else context.args[1:]
+    minutes=settings.default_mute_minutes
+    if action=="mute":
+        minutes,used=_parse_duration_minutes(tail[0] if tail else None,minutes)
+        tail=tail[1:] if used else tail
+    reason=" ".join(tail).strip() or "Moderasi staff"
+    out=await change_restriction(context.bot,target_chat(update),target["telegram_id"],action,
+        actor_id=actor.id,minutes=minutes,reason=reason)
+    await update.message.reply_text(f"{target['member_code']} · {out.message}")
+    if out.ok:
+        await log_moderation_action(context,actor,f"MEMBER_{action.upper()}",target["telegram_id"],reason)
 
 
-@require_role("Moderator")
-async def unmute_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not update.message or not update.effective_user or db.POOL is None:
-        return
+@require_member
+async def mute_cmd(update,context):
+    await _sanction_command(update,context,"mute")
 
-    target = await resolve_target_member(update, context.args)
-    if not target:
-        await update.message.reply_text("Format: <code>/unmute [@user atau Member ID]</code>", parse_mode="HTML")
-        return
-
-    try:
-        await context.bot.restrict_chat_member(
-            chat_id=settings.main_group_id,
-            user_id=target["telegram_id"],
-            permissions=ChatPermissions(
-                can_send_messages=True,
-                can_send_polls=True,
-                can_send_other_messages=True,
-                can_add_web_page_previews=True,
-            ),
-        )
-    except Exception:
-        pass
-
-    async with db.POOL.acquire() as conn:
-        await conn.execute(
-            "UPDATE memberships SET status = 'Active', updated_by = $1, updated_at = NOW() WHERE user_id = $2",
-            update.effective_user.id,
-            target["id"],
-        )
-
-    await log_moderation_action(
-        context,
-        update.effective_user,
-        "MEMBER_UNMUTED",
-        target_tg_id=target["telegram_id"],
-        details=target["member_code"],
-    )
-    await update.message.reply_text(
-        f"Akses komunikasi <code>{target['member_code']}</code> telah dipulihkan.",
-        parse_mode="HTML",
-    )
-
+@require_member
+async def unmute_cmd(update,context):
+    await _sanction_command(update,context,"unmute")
 
 @require_role("Administrator")
-async def kick_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not update.message or not update.effective_user or db.POOL is None:
-        return
-
-    actor = update.effective_user
-    actor_member = context.user_data["member"]
-    target = await resolve_target_member(update, context.args)
-    if not target or not _can_moderate(actor.id, actor_member["hierarchy_level"], target):
-        await update.message.reply_text("Target tidak valid atau memiliki jabatan lebih tinggi.")
-        return
-
-    reason_args = context.args if update.message.reply_to_message else context.args[1:]
-    reason = " ".join(reason_args).strip() or "Dikeluarkan dari grup oleh Administrator."
-
-    try:
-        await context.bot.ban_chat_member(chat_id=settings.main_group_id, user_id=target["telegram_id"])
-        await context.bot.unban_chat_member(chat_id=settings.main_group_id, user_id=target["telegram_id"])
-    except Exception as exc:
-        await update.message.reply_text(f"Gagal kick member: {html.escape(str(exc))}", parse_mode="HTML")
-        return
-
-    async with db.POOL.acquire() as conn:
-        await conn.execute(
-            "UPDATE memberships SET status = 'Inactive', updated_by = $1, updated_at = NOW() WHERE user_id = $2",
-            actor.id,
-            target["id"],
-        )
-
-    await log_moderation_action(
-        context,
-        actor,
-        "MEMBER_KICKED",
-        target_tg_id=target["telegram_id"],
-        details=f"{target['member_code']} | {reason}",
-    )
-    await update.message.reply_text(
-        f"<code>{target['member_code']}</code> dikeluarkan dari grup.\nAlasan: {html.escape(reason)}",
-        parse_mode="HTML",
-    )
-
+async def kick_cmd(update,context):
+    await _sanction_command(update,context,"kick")
 
 @require_role("Administrator")
-async def ban_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not update.message or not update.effective_user or db.POOL is None:
-        return
-
-    actor = update.effective_user
-    actor_member = context.user_data["member"]
-    target = await resolve_target_member(update, context.args)
-    if not target or not _can_moderate(actor.id, actor_member["hierarchy_level"], target):
-        await update.message.reply_text("Target tidak valid atau memiliki jabatan lebih tinggi.")
-        return
-
-    reason_args = context.args if update.message.reply_to_message else context.args[1:]
-    reason = " ".join(reason_args).strip() or "Pelanggaran berat (Permanent Ban)."
-
-    try:
-        await context.bot.ban_chat_member(chat_id=settings.main_group_id, user_id=target["telegram_id"])
-    except Exception as exc:
-        await update.message.reply_text(f"Gagal ban member: {html.escape(str(exc))}", parse_mode="HTML")
-        return
-
-    async with db.POOL.acquire() as conn:
-        await conn.execute(
-            "UPDATE memberships SET status = 'Banned', updated_by = $1, updated_at = NOW() WHERE user_id = $2",
-            actor.id,
-            target["id"],
-        )
-
-    await log_moderation_action(
-        context,
-        actor,
-        "MEMBER_BANNED",
-        target_tg_id=target["telegram_id"],
-        details=f"{target['member_code']} | {reason}",
-    )
-    await update.message.reply_text(
-        f"<b>{settings.circle_name} • PERMANENT BAN</b>\n\n"
-        f"• Target: <code>{target['member_code']}</code>\n"
-        f"• Alasan: {html.escape(reason)}",
-        parse_mode="HTML",
-    )
-
+async def ban_cmd(update,context):
+    await _sanction_command(update,context,"ban")
 
 @require_role("Administrator")
-async def unban_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not update.message or not update.effective_user or db.POOL is None:
-        return
-
-    target = await resolve_target_member(update, context.args)
-    if not target:
-        await update.message.reply_text("Format: <code>/unban [@user atau Member ID]</code>", parse_mode="HTML")
-        return
-
-    try:
-        await context.bot.unban_chat_member(
-            chat_id=settings.main_group_id,
-            user_id=target["telegram_id"],
-            only_if_banned=True,
-        )
-    except Exception:
-        pass
-
-    async with db.POOL.acquire() as conn:
-        await conn.execute(
-            "UPDATE memberships SET status = 'Active', updated_by = $1, updated_at = NOW() WHERE user_id = $2",
-            update.effective_user.id,
-            target["id"],
-        )
-
-    await log_moderation_action(
-        context,
-        update.effective_user,
-        "MEMBER_UNBANNED",
-        target_tg_id=target["telegram_id"],
-        details=target["member_code"],
-    )
-    await update.message.reply_text(
-        f"Status ban <code>{target['member_code']}</code> telah dicabut.",
-        parse_mode="HTML",
-    )
+async def unban_cmd(update,context):
+    await _sanction_command(update,context,"unban")
 
 
 @require_role("Moderator")
@@ -414,7 +245,7 @@ async def purge_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     current_msg_id = update.message.message_id
     deleted = 0
 
-    for msg_id in range(current_msg_id, current_msg_id - count - 1, -1):
+    for msg_id in range(current_msg_id - 1, max(0,current_msg_id - count - 1), -1):
         try:
             await context.bot.delete_message(chat_id=chat_id, message_id=msg_id)
             deleted += 1
@@ -452,38 +283,40 @@ async def pin_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 @require_role("Administrator")
-async def lock_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not update.message or not update.effective_chat:
-        return
-
-    await context.bot.set_chat_permissions(
-        chat_id=update.effective_chat.id,
-        permissions=ChatPermissions(can_send_messages=False),
-    )
-    await update.message.reply_text(
-        f"<b>{settings.circle_name} • CHAT LOCKED</b>\nGrup dikunci sementara oleh Administrator.",
-        parse_mode="HTML",
-    )
-
+async def lock_cmd(update,context):
+    if not update.message or update.effective_chat.type not in ("group","supergroup"):return
+    import json
+    chat_id=update.effective_chat.id
+    key=f"lock:{chat_id}"
+    async with db.POOL.acquire() as conn:
+        existing=await conn.fetchval("SELECT value FROM bot_settings WHERE key=$1",key)
+        if existing:
+            await update.message.reply_text("Grup sudah dalam mode lock Ruthless.");return
+        chat=await context.bot.get_chat(chat_id)
+        if not chat.permissions:
+            await update.message.reply_text("Izin grup tidak dapat diperiksa.");return
+        await conn.execute("INSERT INTO bot_settings(key,value) VALUES($1,$2)",key,json.dumps(chat.permissions.to_dict()))
+    try:
+        await context.bot.set_chat_permissions(chat_id,ChatPermissions.no_permissions(),use_independent_chat_permissions=True)
+    except Exception:
+        await update.message.reply_text("Lock belum berhasil. Snapshot izin tersimpan; gunakan /unlock untuk pemulihan.");return
+    await update.message.reply_text("Grup dikunci. /unlock mengembalikan izin sebelumnya.")
 
 @require_role("Administrator")
-async def unlock_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not update.message or not update.effective_chat:
-        return
-
-    await context.bot.set_chat_permissions(
-        chat_id=update.effective_chat.id,
-        permissions=ChatPermissions(
-            can_send_messages=True,
-            can_send_polls=True,
-            can_send_other_messages=True,
-            can_add_web_page_previews=True,
-        ),
-    )
-    await update.message.reply_text(
-        f"<b>{settings.circle_name} • CHAT UNLOCKED</b>\nAkses percakapan grup dibuka kembali.",
-        parse_mode="HTML",
-    )
+async def unlock_cmd(update,context):
+    if not update.message or update.effective_chat.type not in ("group","supergroup"):return
+    import json
+    chat_id=update.effective_chat.id;key=f"lock:{chat_id}"
+    async with db.POOL.acquire() as conn:snapshot=await conn.fetchval("SELECT value FROM bot_settings WHERE key=$1",key)
+    if not snapshot:
+        await update.message.reply_text("Tidak ada snapshot lock. Atur izin default melalui Pengaturan Grup Telegram.");return
+    try:
+        perms=ChatPermissions.de_json(json.loads(snapshot),context.bot)
+        await context.bot.set_chat_permissions(chat_id,perms,use_independent_chat_permissions=True)
+    except Exception:
+        await update.message.reply_text("Unlock belum berhasil, snapshot tetap aman.");return
+    async with db.POOL.acquire() as conn:await conn.execute("DELETE FROM bot_settings WHERE key=$1",key)
+    await update.message.reply_text("Izin grup sebelumnya dipulihkan.")
 
 
 @require_role("Administrator")
@@ -496,8 +329,7 @@ async def slowmode_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         return
 
     delay = int(context.args[0])
-    await context.bot.set_chat_slow_mode_delay(chat_id=update.effective_chat.id, slow_mode_delay=delay)
-    await update.message.reply_text(f"Slowmode diatur ke <b>{delay} detik</b>.", parse_mode="HTML")
+    await update.message.reply_text("Slowmode diatur lewat Info grup → Edit → Permissions di Telegram; Bot API tidak menyediakan tombol ini.")
 
 
 @require_member
@@ -515,13 +347,14 @@ async def report_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     async with db.POOL.acquire() as conn:
         rep_id = await conn.fetchval(
             """
-            INSERT INTO reports (reporter_id, reported_id, reason)
-            VALUES ($1, $2, $3)
+            INSERT INTO reports (reporter_id, reported_id, reason,chat_id)
+            VALUES ($1, $2, $3,$4)
             RETURNING id
             """,
             update.effective_user.id,
             reported_user.id,
             reason,
+            target_chat(update),
         )
 
     await update.message.reply_text(
@@ -552,7 +385,7 @@ async def logs_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     async with db.POOL.acquire() as conn:
         rows = await conn.fetch(
             """
-            SELECT action, actor_telegram_id, details, created_at
+            SELECT action, actor_id, details, created_at
             FROM moderation_logs
             ORDER BY created_at DESC
             LIMIT 12
