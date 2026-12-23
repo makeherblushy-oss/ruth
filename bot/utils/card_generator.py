@@ -1,7 +1,7 @@
 """Landscape editorial member pass. No fake QR or public Telegram ID."""
 import io
 from pathlib import Path
-from PIL import Image, ImageDraw, ImageFont, ImageOps, ImageEnhance
+from PIL import Image, ImageDraw, ImageFont, ImageOps, ImageEnhance, ImageFilter
 from bot.config import settings
 
 FONTS = Path(__file__).resolve().parents[1] / "assets" / "fonts"
@@ -25,6 +25,44 @@ def textfit(draw,xy,value,size,width,color,style="regular"):
     value,f=fit(draw,str(value),size,width,style)
     draw.text(xy,value,font=f,fill=color)
 
+def paint_ic_photo(card,photo):
+    """Telegram-friendly 1:1 photo field, with no crop and protected face detail."""
+    photo=ImageEnhance.Contrast(ImageOps.grayscale(photo).convert("RGB")).enhance(1.05)
+    # The enlarged copy is only the ambient background and may be cropped.
+    backdrop=ImageOps.fit(photo,(480,620),method=Image.Resampling.BICUBIC)
+    backdrop=ImageEnhance.Brightness(backdrop.filter(ImageFilter.GaussianBlur(32))).enhance(.42)
+    blend=Image.new("L",(480,620));d=ImageDraw.Draw(blend)
+    for x in range(480):
+        d.line((x,0,x,619),fill=int(255*min(1,x/120)**1.4))
+    card.paste(backdrop,(600,0),blend)
+    # Full photo inside a square, including non-square source photos.
+    fitted=ImageOps.contain(photo,(472,472),method=Image.Resampling.LANCZOS)
+    x=608+(472-fitted.width)//2
+    y=(620-fitted.height)//2
+    # Extend the picture's own top and bottom edge into the empty card space.
+    # The gradient fades outward, instead of laying a dark mask over the face.
+    for is_top,space in ((True,y),(False,620-y-fitted.height)):
+        if not space:continue
+        row=fitted.crop((0,0,fitted.width,1) if is_top else (0,fitted.height-1,fitted.width,fitted.height))
+        extension=row.resize((fitted.width,space)).filter(ImageFilter.GaussianBlur(10))
+        fade=Image.new("L",(fitted.width,space));fd=ImageDraw.Draw(fade)
+        for iy in range(space):
+            t=(iy+1)/space if is_top else (space-iy)/space
+            fd.line((0,iy,fitted.width-1,iy),fill=int(255*t*t))
+        card.paste(extension,(x,0 if is_top else y+fitted.height),fade)
+    # A restrained edge fade: min 78% foreground even at the edge, full opacity
+    # after 22 px. No broad mask across a face, no scaling beyond square bounds.
+    feather=Image.new("L",fitted.size)
+    px=feather.load();fw,fh=fitted.size
+    for iy in range(fh):
+        vy=min(1,iy/16,(fh-1-iy)/16)
+        for ix in range(fw):
+            vx=min(1,ix/22,(fw-1-ix)/16)
+            strength=min(vx,vy)
+            px[ix,iy]=int(200+55*(strength*strength*(3-2*strength)))
+    card.paste(fitted,(x,y),feather)
+
+
 def generate_member_card(member=None,avatar_bytes=None,**kwargs):
     data=dict(member or {});data.update(kwargs)
     code=str(data.get("member_code") or "—")
@@ -40,16 +78,11 @@ def generate_member_card(member=None,avatar_bytes=None,**kwargs):
         try:
             with Image.open(io.BytesIO(avatar_bytes)) as img:
                 if img.width*img.height<=30_000_000:
-                    photo=ImageOps.fit(ImageOps.exif_transpose(img).convert("RGB"),(480,H),
-                                       method=Image.Resampling.LANCZOS,centering=(.52,.40))
-                    photo=ImageEnhance.Contrast(ImageOps.grayscale(photo).convert("RGB")).enhance(1.05)
+                    photo=ImageOps.exif_transpose(img).convert("RGB")
         except (ValueError,OSError,Image.DecompressionBombError):
             photo=None
     if photo:
-        mask=Image.new("L",(480,H));md=ImageDraw.Draw(mask)
-        for x in range(480):
-            a=int(255*min(1,x/175)**1.4);md.line((x,0,x,H),fill=a)
-        background.paste(photo,(600,0),mask)
+        paint_ic_photo(background,photo)
     else:
         d=ImageDraw.Draw(background)
         d.text((855,310),(name.strip()[:1] or "R").upper(),font=font(302,"serif"),

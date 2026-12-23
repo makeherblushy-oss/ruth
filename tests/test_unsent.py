@@ -138,3 +138,23 @@ class TestPublication(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any(isinstance(h,CommandHandler) and "menfess" in h.commands for h in app.handlers[0]))
         self.assertTrue(any(isinstance(h,CallbackQueryHandler) and h.pattern.pattern=="^mf:" for h in app.handlers[0]))
         await app.bot.shutdown()
+
+    async def test_photo_contains_all_corners(self):
+        import io
+        from PIL import ImageDraw,ImageOps,ImageEnhance
+        for w,h in ((960,400),(600,600),(400,960)):
+            source=Image.new("RGB",(w,h),(150,150,150))
+            d=ImageDraw.Draw(source)
+            # Brightness-coded corners detect crop or fade on foreground.
+            for x,y,tone in ((0,0,240),(w//2,0,185),(0,h//2,90),(w//2,h//2,35)):
+                d.rectangle((x,y,x+w//2-1,y+h//2-1),fill=(tone,)*3)
+            b=io.BytesIO();source.save(b,"PNG")
+            card=Image.open(generate_member_card({"member_code":"RTH-0024","display_name":"Fixture"},b.getvalue()))
+            expected=ImageOps.contain(ImageEnhance.Contrast(ImageOps.grayscale(source).convert("RGB")).enhance(1.05),(472,472),method=Image.Resampling.LANCZOS)
+            x=608+(472-expected.width)//2;y=(620-expected.height)//2
+            actual=card.crop((x,y,x+expected.width,y+expected.height))
+            inner=(23,17,expected.width-17,expected.height-17)
+            self.assertEqual(actual.crop(inner).tobytes(),expected.crop(inner).tobytes())
+            for ax,ay in ((0,0),(expected.width-1,0),(0,expected.height-1),(expected.width-1,expected.height-1)):
+                self.assertGreaterEqual(actual.getpixel((ax,ay))[0],int(expected.getpixel((ax,ay))[0]*.77))
+            if w==h:self.assertEqual(actual.size,(472,472))
