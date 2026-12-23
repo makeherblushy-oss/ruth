@@ -16,6 +16,7 @@ class FakeBot:
         self.send_message=AsyncMock(return_value=S(message_id=12))
         self.send_photo=AsyncMock(return_value=S(message_id=13))
         self.send_audio=AsyncMock(return_value=S(message_id=14))
+        self.edit_message_caption=AsyncMock()
     async def get_chat(self,ref):
         i={"@maincircle":-10012345,"@unsentcircle":-10023456}.get(ref,ref)
         return S(id=i,type="supergroup" if i==-100 else "channel",username="example_"+str(abs(i)))
@@ -44,8 +45,8 @@ class TestUnsent(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(chat.id,-10023456);self.assertIsNone(error)
             self.assertEqual(len(links[0]),2)
             msg,kb=mf.home_panel(chat,links)
-            self.assertIn("terverifikasi",msg)
-            self.assertTrue(any(b.url for row in kb.inline_keyboard for b in row))
+            self.assertNotIn("terverifikasi",msg)
+            self.assertFalse(any(b.url for row in kb.inline_keyboard for b in row))
 
     async def test_one_channel_inaccessible_keeps_other_check_and_links(self):
         from telegram.error import BadRequest
@@ -103,7 +104,7 @@ class TestPublication(unittest.IsolatedAsyncioTestCase):
         self.store=Store();db.POOL=self.store
         self.bot=FakeBot()
         self.ch=S(id=-10023456)
-        self.d={"key":"fixture-draft","category":"someone","body":"<hello>","photo":"photo-file",
+        self.d={"key":"fixture-draft","category":"random","body":"<hello>","photo":"photo-file",
                 "song":"https://open.spotify.com/track/example","audio":None}
         self.patch1=patch.object(mf,"settings",self.conf);self.patch1.start()
         self.patch2=patch.object(mf,"get_member_record",AsyncMock(return_value={"status":"Active"}));self.patch2.start()
@@ -138,6 +139,8 @@ class TestPublication(unittest.IsolatedAsyncioTestCase):
         with patch.object(mf,"prepare_audio",AsyncMock(return_value=BytesIO(b"fixture"))):
             result=await mf.publish(self.bot,777,{**self.d,"song":None,"audio":"audio"},self.ch)
         self.assertIn("soundtrack tambahan gagal",result)
+        self.bot.edit_message_caption.assert_awaited_once()
+        self.assertIn("Send yours via",self.bot.edit_message_caption.await_args.kwargs["caption"])
         self.assertTrue(any("partial" in a for q,a in self.store.queries))
         self.bot.send_photo.assert_awaited_once()
 
@@ -180,3 +183,63 @@ class TestPublication(unittest.IsolatedAsyncioTestCase):
             for ax,ay in ((0,0),(expected.width-1,0),(0,expected.height-1),(expected.width-1,expected.height-1)):
                 self.assertGreaterEqual(actual.getpixel((ax,ay))[0],int(expected.getpixel((ax,ay))[0]*.77))
             if w==h:self.assertEqual(actual.size,(472,472))
+
+    async def test_to_someone_recipient_only_and_changed_rejected(self):
+        target={"id":888,"username":"membertarget"}
+        d={**self.d,"category":"someone","recipient":target}
+        with patch.object(mf,"resolve_recipient",AsyncMock(return_value={"id":999,"username":"membertarget"})):
+            result=await mf.publish(self.bot,777,d,self.ch)
+            self.assertIn("Penerima tidak valid",result)
+            self.bot.send_photo.assert_not_awaited()
+        with patch.object(mf,"resolve_recipient",AsyncMock(return_value=target)):
+            result=await mf.publish(self.bot,777,d,self.ch)
+            self.assertIn("Menfess terbit",result)
+        caption=self.bot.send_photo.await_args.kwargs["caption"]
+        self.assertIn("To:",caption)
+        self.assertIn("@membertarget",caption)
+        self.assertNotIn("777",caption)
+        self.assertNotIn("888",caption)
+        self.assertNotIn("MF-",caption)
+        self.assertNotIn("#TO_SOMEONE",caption)
+        self.assertIn("Send yours via",caption)
+
+    async def test_to_someone_without_recipient_never_publishes(self):
+        result=await mf.publish(self.bot,777,{**self.d,"category":"someone","recipient":None},self.ch)
+        self.assertIn("Penerima tidak valid",result)
+        self.bot.send_photo.assert_not_awaited()
+        self.assertFalse(getattr(self.store,"reserved",False))
+
+    async def test_audio_only_no_public_code(self):
+        from io import BytesIO
+        with patch.object(mf,"prepare_audio",AsyncMock(return_value=BytesIO(b"fixture"))):
+            result=await mf.publish(self.bot,777,{**self.d,"photo":None,"audio":"fixture","song":None},self.ch)
+        self.assertIn("Menfess terbit",result)
+        kw=self.bot.send_audio.await_args.kwargs
+        self.assertEqual(kw["title"],"Soundtrack")
+        self.assertNotIn("MF-",kw["caption"])
+        self.assertIn("Send yours via",kw["caption"])
+
+    async def test_post_reference_links(self):
+        self.assertEqual(mf.post_reference("https://t.me/ruthunsent/123"),("@ruthunsent",123))
+        self.assertEqual(mf.post_reference("https://t.me/c/1234567890/12"),(-1001234567890,12))
+        self.assertEqual(mf.post_reference("https://t.me/s/ruthunsent/123"),("@ruthunsent",123))
+        self.assertIsNone(mf.post_reference("https://evil.example/ruthunsent/12"))
+        self.assertIsNone(mf.post_reference("https://t.me.evil.example/ruthunsent/12"))
+        for category in ("random","thanks","night"):
+            body=mf.post_text({"category":category,"body":"Sample"},24,"ruthfixturebot")
+            self.assertNotIn("MF-",body)
+            self.assertNotIn("#",body)
+            self.assertIn("?start=unsent",body)
+
+    async def test_photo_audio_text_order(self):
+        from io import BytesIO
+        with patch.object(mf,"prepare_audio",AsyncMock(return_value=BytesIO(b"fixture"))):
+            result=await mf.publish(self.bot,777,{**self.d,"audio":"fixture","song":None},self.ch)
+        self.assertIn("Menfess terbit",result)
+        self.bot.send_photo.assert_awaited_once_with(self.ch.id,self.d["photo"])
+        kw=self.bot.send_audio.await_args.kwargs
+        self.assertEqual(kw["reply_to_message_id"],13)
+        self.assertIn("&lt;hello&gt;",kw["caption"])
+        self.assertIn("Send yours via",kw["caption"])
+        self.assertEqual(kw["title"],"Soundtrack")
+        self.assertIsNotNone(kw["reply_markup"])

@@ -56,6 +56,15 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if rec.get("status") == "Banned" and not is_owner(user.id):
         await update.message.reply_text("Akun dibatasi. Hubungi staff untuk review.")
         return
+    # Keep RP identity, ID and role; refresh only the current Telegram username.
+    if user.username and rec.get("username")!=user.username:
+        try:
+            async with db.POOL.acquire() as conn:
+                await conn.execute("UPDATE users SET username=$1 WHERE telegram_id=$2",user.username,user.id)
+        except Exception:logging.getLogger(__name__).warning("Username refresh unavailable")
+    if getattr(context,"args",None) and context.args[0]=="unsent":
+        from bot.handlers.menfess import cmd
+        await cmd(update,context);return
     context.user_data.pop("mem_awaiting",None)
     context.user_data.pop("admin_awaiting",None)
     if context.user_data.get("unsent_draft"):context.user_data["unsent_draft"].pop("input",None)

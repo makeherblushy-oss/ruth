@@ -113,13 +113,30 @@ def blocked_menu(links):
     return K([*links,[B("Cek ulang",callback_data="mf:home")],[B("Kembali",callback_data="mem:home")]])
 
 def home_panel(ch,links=()):
-    rows=[[B("Tulis menfess",callback_data="mf:new")],[B("Kirimanku",callback_data="mf:history")]]
-    rows.extend(links)
-    rows.append([B("Kembali",callback_data="mem:home")])
-    return ("<b>RUTHLESS / UNSENT</b>\nAda yang belum sempat lu bilang?\n"
-            "✅ Grup utama · Channel utama · Unsent terverifikasi.\n\n"
-            "Tulis pesan, lampirkan foto atau lagu. Nama akun tidak ditampilkan oleh bot; "
-            "operator/pemilik grup dapat melacak kode kiriman jika ada laporan. Jangan masukkan data pribadi.",K(rows))
+    # Join links and verification status belong ONLY on blocked_menu.
+    rows=[[B("Tulis menfess",callback_data="mf:new")],[B("Kirimanku",callback_data="mf:history")],
+          [B("Kembali",callback_data="mem:home")]]
+    return ("<b>RUTHLESS / UNSENT</b>\nAda yang belum sempat lu bilang?\n\n"
+            "Kirim pesan anonim. Foto dan lagu opsional.\n"
+            "Identitas pengirim hanya dapat diaudit operator/pemilik grup jika ada laporan.",K(rows))
+
+
+async def resolve_recipient(bot,sender_id,value):
+    """Resolve a current RP member from their public Telegram handle, never arbitrary IDs."""
+    value=(value or "").strip().lstrip("@")
+    if not re.fullmatch(r"[A-Za-z0-9_]{1,32}",value):return None
+    async with db.POOL.acquire() as conn:
+        rows=await conn.fetch("""SELECT u.telegram_id FROM users u JOIN memberships m ON m.user_id=u.id
+            WHERE lower(u.username)=lower($1) AND m.status='Active' AND u.telegram_id!=$2 LIMIT 8""",value,sender_id)
+    for row in rows:
+        try:
+            target=await bot.get_chat_member(settings.main_group_id,row["telegram_id"])
+            username=getattr(target.user,"username",None)
+            if username and username.casefold()==value.casefold() and not await registration_block_reason(target,row["telegram_id"]):
+                return {"id":row["telegram_id"],"username":username}
+        except Exception:continue
+    return None
+
 
 def draft(context):
     d=context.user_data.get(KEY)
@@ -129,25 +146,37 @@ def draft(context):
 
 def fresh(context):
     context.user_data.pop("mem_awaiting",None);context.user_data.pop("admin_awaiting",None)
-    d={"key":secrets.token_hex(12),"expires":monotonic()+900,"category":"random","body":"","photo":None,"audio":None,"song":None}
+    d={"key":secrets.token_hex(12),"expires":monotonic()+900,"category":"random","body":"","photo":None,"audio":None,"song":None,"recipient":None}
     context.user_data[KEY]=d
     return d
 
-def categories():
+def categories(back="mf:home"):
     return keyboard([[("To Someone","mf:cat:someone"),("Appreciation","mf:cat:thanks")],
-                     [("Late Night","mf:cat:night"),("Random","mf:cat:random")]],"mf:home")
+                     [("Late Night","mf:cat:night"),("Random","mf:cat:random")]],back)
 
 def summary(d):
-    return (f"<b>{CATEGORIES[d['category']]}</b>\n"+(html.escape(d["body"]) if d["body"] else "<i>Belum ada pesan.</i>")+
+    target=d.get("recipient")
+    recipient_line=("\nUntuk: @"+html.escape(target["username"]) if target else "\nUntuk: belum dipilih") if d["category"]=="someone" else ""
+    return (f"<b>{CATEGORIES[d['category']]}</b>"+recipient_line+"\n"+
+        (html.escape(d["body"]) if d["body"] else "<i>Belum ada pesan.</i>")+
         "\n\nFoto: "+("terlampir" if d["photo"] else "opsional")+
         "\nLagu: "+("tautan" if d["song"] else "audio terlampir" if d["audio"] else "opsional")+
         "\nAnonim · langsung terbit setelah konfirmasi.")
 
 def draft_keyboard(d):
-    return keyboard([[("Ubah teks" if d["body"] else "Tulis teks","mf:edit:body"),("Kategori","mf:category")],
-        [("Foto" if not d["photo"] else "Ganti foto","mf:edit:photo"),("Lagu","mf:edit:song")],
-        [("Hapus foto","mf:clear:photo"),("Hapus lagu","mf:clear:song")],
-        [("Preview & kirim","mf:preview")]],"mf:home")
+    rows=[[("Ubah teks" if d["body"] else "Tulis teks","mf:edit:body"),("Kategori","mf:category")]]
+    if d["category"]=="someone":rows.append([("Ubah penerima" if d.get("recipient") else "Pilih penerima","mf:edit:recipient")])
+    rows.append([("Tambah foto" if not d["photo"] else "Ganti foto","mf:edit:photo"),
+                 ("Tambah lagu" if not (d["audio"] or d["song"]) else "Ganti lagu","mf:edit:song")])
+    clear=[]
+    if d["photo"]:clear.append(("Hapus foto","mf:clear:photo"))
+    if d["song"] or d["audio"]:clear.append(("Hapus lagu","mf:clear:song"))
+    if clear:rows.append(clear)
+    rows.append([("Preview & kirim","mf:preview")])
+    return keyboard(rows,"mf:home")
+
+BODY_PROMPT="<b>Tulis menfess</b>\nKetik pesan langsung, atau kirim satu foto dengan caption. Lagu bisa ditambah setelahnya. Maksimum 600 karakter."
+RECIPIENT_PROMPT="<b>To Someone</b>\nKetik @username member yang dituju. Username penerima tampil di channel; identitas pengirim tetap anonim."
 
 async def cmd(update,context):
     if not update.message or not update.effective_user:return
@@ -155,10 +184,12 @@ async def cmd(update,context):
         me=await context.bot.get_me()
         await update.message.reply_text("Menfess hanya di chat pribadi.",reply_markup=K([[B("Buka bot",url=f"https://t.me/{me.username}")]]))
         return
-    context.user_data.pop(KEY,None)
+    d=draft(context)
+    if d:d.pop("input",None);d.pop("previewed",None)
     context.user_data.pop("mem_awaiting",None);context.user_data.pop("admin_awaiting",None)
     ch,err,links=await gate(context.bot,update.effective_user.id)
     text,kb=(err,blocked_menu(links)) if err else home_panel(ch,links)
+    if not err and d:kb=K([[B("Lanjut draft",callback_data="mf:draft")],*kb.inline_keyboard])
     sent=await update.message.reply_text(text,parse_mode="HTML",reply_markup=kb)
     context.user_data.update(ui_panel_msg_id=sent.message_id,ui_panel_chat_id=sent.chat_id)
 
@@ -172,9 +203,25 @@ async def handle_input(update,context):
     if not rec or rec["status"]!="Active":
         context.user_data.pop(KEY,None);await msg.reply_text("Akses member tidak aktif.");return True
     error=None
-    if kind=="body":
-        if not text or len(text.encode("utf-16-le"))//2>600:error="Tulis pesan 1–600 karakter."
-        else:d["body"]=text
+    if kind=="recipient":
+        recipient=await resolve_recipient(context.bot,update.effective_user.id,text)
+        if not recipient:error="Username member aktif tidak ditemukan atau sudah berubah. Coba lagi; minta member tersebut buka /start untuk memperbarui username."
+        else:
+            d["recipient"]=recipient
+            if not d["body"]:
+                d["input"]="body";d["expires"]=monotonic()+900
+                await edit_tracked_panel(context,msg,BODY_PROMPT,keyboard([],"mf:draft"))
+                d["panel"]=context.user_data.get("ui_panel_msg_id")
+                return True
+    elif kind=="body":
+        photo=msg.photo
+        body=(msg.caption or "").strip() if photo else text
+        if not body or len(body.encode("utf-16-le"))//2>600:error="Tulis pesan atau foto dengan caption 1–600 karakter."
+        elif photo and ((photo[-1].file_size or 0)>LIMIT or msg.media_group_id):
+            error="Pilih satu foto maksimal 10 MB."
+        else:
+            d["body"]=body
+            if photo:d["photo"]=photo[-1].file_id
     elif kind=="photo":
         if not msg.photo:error="Kirim satu foto sebagai foto Telegram, bukan dokumen."
         elif (msg.photo[-1].file_size or 0)>LIMIT:error="Foto maksimal 10 MB."
@@ -194,9 +241,25 @@ async def handle_input(update,context):
     await edit_tracked_panel(context,msg,summary(d),draft_keyboard(d))
     return True
 
-def post_text(d,pid):
-    tag="#"+CATEGORIES[d["category"]].upper().replace(" ","_")
-    return f"<b>{tag} / MF-{pid:04d}</b>\n\n{html.escape(d['body'])}\n\n<i>Sent anonymously.</i>"
+def unsent_bot_link(username):
+    if username and re.fullmatch(r"[A-Za-z0-9_]{1,32}",username):
+        return f"https://t.me/{username}?start=unsent"
+    return None
+
+
+def post_text(d,pid=None,bot_username=None):
+    """Public editorial caption; the internal audit ID never appears on channel."""
+    target=d.get("recipient")
+    if d["category"]=="someone" and target:
+        header=f"<b>To:</b> @{html.escape(target['username'])}\n\n"
+    elif d["category"] in ("thanks","night"):
+        header=f"<b>{CATEGORIES[d['category']]}</b>\n\n"
+    else:
+        header=""
+    link=unsent_bot_link(bot_username)
+    footer=(f'<i>Send yours via <a href="{link}">@{html.escape(bot_username)}</a>.</i>'
+        if link else "<i>Send yours via Ruthless.</i>")
+    return header+html.escape(d["body"])+"\n\n"+footer
 
 async def prepare_audio(bot,file_id):
     """Remove common embedded MP3/M4A tags; do not reuse original filename or audio metadata."""
@@ -242,6 +305,13 @@ async def publish(bot,uid,d,ch):
     if err:
         if audio:audio.close()
         return err
+    if d["category"]=="someone":
+        target=d.get("recipient")
+        actual=await resolve_recipient(bot,uid,target["username"]) if target else None
+        if not actual or actual["id"]!=target["id"]:
+            if audio:audio.close()
+            return "Penerima tidak valid atau username berubah. Pilih penerima lagi."
+        d["recipient"]=actual
     pid,err=await reserve(uid,d,ch)
     if err:
         if audio:audio.close()
@@ -250,25 +320,37 @@ async def publish(bot,uid,d,ch):
     try:
         me=await bot.get_me()
         buttons=[]
-        if d["song"]:buttons.append([B("Dengarkan",url=d["song"])])
-        if getattr(me,"username",None):buttons.append([B("Kirim menfess",url=f"https://t.me/{me.username}?start=hub")])
-        kb=K(buttons) if buttons else None
-        caption=post_text(d,pid)
+        if d["song"]:buttons.append(B("Dengarkan",url=d["song"]))
+        bot_link=unsent_bot_link(getattr(me,"username",None))
+        if bot_link:buttons.append(B("Kirim menfess",url=bot_link))
+        kb=K([buttons]) if buttons else None
+        caption=post_text(d,pid,getattr(me,"username",None))
         if d["photo"]:
-            post=await bot.send_photo(ch.id,d["photo"],caption=caption,parse_mode="HTML",reply_markup=kb)
+            # For the combined variant, photo first; the audio player carries
+            # the complete text/caption and promotional buttons underneath.
+            if audio:post=await bot.send_photo(ch.id,d["photo"])
+            else:post=await bot.send_photo(ch.id,d["photo"],caption=caption,parse_mode="HTML",reply_markup=kb)
         elif audio:
-            post=await bot.send_audio(ch.id,audio,caption=caption,title=f"Soundtrack MF-{pid:04d}",performer="Ruthless / Unsent",parse_mode="HTML",reply_markup=kb)
+            post=await bot.send_audio(ch.id,audio,caption=caption,title="Soundtrack",performer="Ruthless / Unsent",parse_mode="HTML",reply_markup=kb)
         else:
             post=await bot.send_message(ch.id,caption,parse_mode="HTML",reply_markup=kb,disable_web_page_preview=True)
         # Save primary message before attempting secondary audio; never retry the primary post.
         async with db.POOL.acquire() as conn:
             await conn.execute("UPDATE menfess_posts SET message_id=$2,status=$3 WHERE id=$1",pid,post.message_id,"partial" if audio and d["photo"] else "sent")
         if audio and d["photo"]:
-            track=await bot.send_audio(ch.id,audio,title=f"Soundtrack MF-{pid:04d}",performer="Ruthless / Unsent",caption=f"Soundtrack · MF-{pid:04d}",reply_to_message_id=post.message_id)
+            track=await bot.send_audio(ch.id,audio,title="Soundtrack",performer="Ruthless / Unsent",
+                caption=caption,parse_mode="HTML",reply_markup=kb,reply_to_message_id=post.message_id)
             audio_id=track.message_id
         state="sent"
     except (BadRequest,Forbidden):
         state="partial" if post else "failed"
+        # If Telegram definitively rejects the audio, retain the text on the
+        # photo rather than leaving an unexplained image. Never retry audio.
+        if post and audio and d["photo"]:
+            try:
+                await bot.edit_message_caption(chat_id=ch.id,message_id=post.message_id,
+                    caption=caption,parse_mode="HTML",reply_markup=kb)
+            except Exception:log.warning("Unsent fallback caption unavailable for MF-%s",pid)
     except Exception:
         state="uncertain"
         log.warning("Unsent delivery uncertain for MF-%s",pid)
@@ -319,12 +401,18 @@ async def callback(update,context):
     elif not d:
         text="Draft habis atau bot baru dimulai ulang. Tulis menfess lagi.";kb=keyboard([[("Tulis menfess","mf:new")]],"mf:home")
     elif action.startswith("mf:cat:") and action.split(":")[-1] in CATEGORIES:
-        d["category"]=action.split(":")[-1];text=summary(d);kb=draft_keyboard(d)
+        category=action.split(":")[-1];d["category"]=category
+        if category!="someone":d["recipient"]=None
+        if category=="someone" and not d.get("recipient"):
+            d["input"]="recipient";d["panel"]=q.message.message_id;text=RECIPIENT_PROMPT;kb=keyboard([],"mf:draft")
+        elif not d["body"]:
+            d["input"]="body";d["panel"]=q.message.message_id;text=BODY_PROMPT;kb=keyboard([],"mf:draft")
+        else:text=summary(d);kb=draft_keyboard(d)
     elif action=="mf:category":
-        text="Pilih kategori.";kb=categories()
-    elif action.startswith("mf:edit:") and action.split(":")[-1] in ("body","photo","song"):
+        text="Pilih kategori.";kb=categories("mf:draft")
+    elif action.startswith("mf:edit:") and action.split(":")[-1] in ("body","photo","song","recipient"):
         kind=action.split(":")[-1];d["input"]=kind;d["panel"]=q.message.message_id
-        text={"body":"Tulis pesan 1–600 karakter. Jangan masukkan data pribadi.",
+        text={"body":BODY_PROMPT,"recipient":RECIPIENT_PROMPT,
               "photo":"Kirim satu foto. Pastikan tidak ada identitas yang tidak ingin dipublikasikan.",
               "song":"Kirim link Spotify/YouTube atau satu MP3/M4A maksimal 10 MB yang boleh dibagikan."}[kind]
         kb=keyboard([],"mf:draft")
@@ -333,10 +421,16 @@ async def callback(update,context):
         else:d["song"]=None;d["audio"]=None
         text=summary(d);kb=draft_keyboard(d)
     elif action=="mf:preview":
-        if not d["body"]:text="Isi teks dahulu.";kb=draft_keyboard(d)
+        if d["category"]=="someone" and not d.get("recipient"):text="Pilih @username penerima dahulu.";kb=draft_keyboard(d)
+        elif not d["body"]:text="Isi teks dahulu.";kb=draft_keyboard(d)
         else:
-            text="<b>Preview · terbit langsung</b>\n\n"+summary(d)
-            kb=keyboard([[("Terbitkan sekarang",f"mf:send:{d['key']}"),("Edit lagi","mf:draft")]],"mf:home")
+            me=await context.bot.get_me()
+            text="<b>Preview · belum terbit</b>\n\n"+post_text(d,bot_username=getattr(me,"username",None))
+            if d["photo"] and d["audio"]:text+="\n\n<i>Di channel: foto dulu, lalu pemutar musik dengan teks di bawahnya.</i>"
+            rows=[]
+            if d["song"]:rows.append([B("Dengarkan",url=d["song"])])
+            rows.extend([[B("Terbitkan sekarang",callback_data=f"mf:send:{d['key']}"),B("Edit lagi",callback_data="mf:draft")],[B("Kembali",callback_data="mf:home")]])
+            kb=K(rows)
             # Render actual media in private preview; no channel interaction yet.
             if d["photo"] or d["audio"]:
                 try:
@@ -358,7 +452,7 @@ async def callback(update,context):
             # A click is explicit publication authorization; never forward user message.
             text=await publish(context.bot,uid,d,ch)
             # Preserve draft if validation failed, otherwise one-shot token is reserved.
-            if text.startswith(("Ada kata","Audio tidak","Lengkapi akses","Keanggotaan","Batas","Bot belum","Konfigurasi","Member belum","Unsent belum","Grup utama","Channel utama","Channel Unsent","Database belum")):
+            if text.startswith(("Ada kata","Audio tidak","Lengkapi akses","Keanggotaan","Batas","Bot belum","Konfigurasi","Member belum","Unsent belum","Grup utama","Channel utama","Channel Unsent","Database belum","Penerima")):
                 kb=keyboard([[("Edit lagi","mf:draft")]],"mf:home")
             else:
                 context.user_data.pop(KEY,None);kb=keyboard([[("Kirimanku","mf:history"),("Tulis lagi","mf:new")]],"mf:home")
@@ -367,17 +461,49 @@ async def callback(update,context):
     msg=await smart_render(q,context,text,kb)
     if d and d.get("input") and msg:d["panel"]=msg.message_id
 
+def post_reference(value):
+    """Parse a Telegram post link without fetching arbitrary URLs."""
+    try:
+        p=urlsplit(value)
+        if p.scheme!="https" or p.netloc!="t.me":return None
+        parts=p.path.strip("/").split("/")
+        if len(parts)==3 and parts[0]=="s":parts=parts[1:]
+        if not parts or not re.fullmatch(r"[1-9][0-9]{0,15}",parts[-1]):return None
+        mid=int(parts[-1])
+        if len(parts)==3 and parts[0]=="c" and re.fullmatch(r"[1-9][0-9]{0,15}",parts[1]):
+            chat_id=int("-100"+parts[1])
+            return (chat_id,mid) if chat_id>=-(2**63) else None
+        if len(parts)==2 and re.fullmatch(r"[A-Za-z0-9_]{1,32}",parts[0]):
+            return "@"+parts[0],mid
+    except (ValueError,TypeError):pass
+    return None
+
+
 async def audit_cmd(update,context):
-    """Identity lookup is limited to the same owner/operator policy as mute."""
+    """Operator/group owner only; resolve sender by post link or old internal code."""
     from bot.moderation_service import can_manage_mute
     if not update.message or update.effective_chat.type!="private":return
     if not await can_manage_mute(context.bot,update.effective_user.id):
         await update.message.reply_text("Audit Unsent hanya untuk operator/pemilik grup.");return
-    token=(context.args[0] if context.args else "").upper().removeprefix("MF-")
-    if not token.isascii() or not token.isdigit() or len(token)>16:
-        await update.message.reply_text("Format: /menfessaudit MF-0024");return
-    async with db.POOL.acquire() as conn:
-        row=await conn.fetchrow("""SELECT p.id,p.status,p.created_at,u.member_code,u.display_name FROM menfess_posts p LEFT JOIN users u ON u.telegram_id=p.telegram_id WHERE p.id=$1""",int(token))
+    raw=context.args[0] if context.args else ""
+    token=raw.upper().removeprefix("MF-")
+    sql="""SELECT p.id,p.status,p.created_at,u.member_code,u.display_name FROM menfess_posts p LEFT JOIN users u ON u.telegram_id=p.telegram_id """
+    if token.isascii() and token.isdigit() and len(token)<=16:
+        where="WHERE p.id=$1";args=(int(token),)
+    else:
+        ref=post_reference(raw)
+        if not ref:
+            await update.message.reply_text("Format: /menfessaudit <link postingan Telegram>");return
+        chat_id,mid=ref
+        if isinstance(chat_id,str):
+            try:
+                chat=await context.bot.get_chat(chat_id)
+                if chat.type!="channel":raise ValueError("not channel")
+                chat_id=chat.id
+            except Exception:
+                await update.message.reply_text("Channel pada link belum bisa diperiksa.");return
+        where="WHERE p.channel_id=$1 AND (p.message_id=$2 OR p.audio_message_id=$2)";args=(chat_id,mid)
+    async with db.POOL.acquire() as conn:row=await conn.fetchrow(sql+where,*args)
     if row:
-        await update.message.reply_text(f"<b>Audit MF-{row['id']:04d}</b>\n{html.escape(row['member_code'] or 'Tidak terdaftar')} · {html.escape(row['display_name'] or 'Tidak tersedia')}\nStatus: {html.escape(row['status'])}",parse_mode="HTML")
-    else:await update.message.reply_text("Kode menfess tidak ditemukan.")
+        await update.message.reply_text(f"<b>Audit Unsent</b>\n{html.escape(row['member_code'] or 'Tidak terdaftar')} · {html.escape(row['display_name'] or 'Tidak tersedia')}\nStatus: {html.escape(row['status'])}",parse_mode="HTML")
+    else:await update.message.reply_text("Postingan tidak ditemukan dalam catatan Unsent.")
