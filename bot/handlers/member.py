@@ -1,9 +1,10 @@
 import html
+import logging
 from telegram import Update
 from telegram.ext import ContextTypes
 from bot import database as db
 from bot.config import settings
-from bot.lifecycle import ensure_registered,present
+from bot.lifecycle import ensure_registered,registration_block_reason,registration_message
 from bot.handlers.member_callbacks import fetch_ic_photo_bytes, member_home_keyboard, home_text
 from bot.utils.card_generator import generate_member_card
 from bot.utils.permissions import (
@@ -34,23 +35,22 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                 raw_rec=await get_member_record(user.id)
         except Exception:pass
     if not raw_rec:
+        actual=None;reason=None
         try:
-            actual=await context.bot.get_chat_member(settings.main_group_id,user.id)
-            if (present(actual) and actual.status!="restricted") or is_owner(user.id):
-                await ensure_registered(user,activate=True,telegram_status=actual.status)
-                raw_rec=await get_member_record(user.id)
+            if not is_owner(user.id):
+                actual=await context.bot.get_chat_member(settings.main_group_id,user.id)
+                reason=await registration_block_reason(actual,user.id)
         except Exception:
-            pass
-
-    if not raw_rec:
-        await update.message.reply_text(
-            f"<b>{settings.circle_name} • SYSTEM ACCESS</b>\n\n"
-            f"Halo, <b>{html.escape(user.first_name)}</b>.\n"
-            "Identitas kamu belum terdaftar di database circle.\n\n"
-            "Ketik <code>/register</code> untuk membuat Member ID dan membuka akses menu.",
-            parse_mode="HTML",
-        )
-        return
+            reason="unavailable"
+        if reason:
+            await update.message.reply_text(registration_message(reason));return
+        try:
+            await ensure_registered(user,activate=True,telegram_status=actual.status if actual else None)
+            raw_rec=await get_member_record(user.id)
+        except Exception as exc:
+            logging.getLogger(__name__).error("Registration rejected: %s table=%s column=%s",type(exc).__name__,getattr(exc,"table_name",None),getattr(exc,"column_name",None))
+        if not raw_rec:
+            await update.message.reply_text(registration_message("storage"));return
 
     rec = dict(raw_rec)
     if rec.get("status") == "Banned" and not is_owner(user.id):
@@ -80,16 +80,20 @@ async def register_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     if existing:
         await update.message.reply_text(f"Member ID kamu: {existing['member_code']}. Buka /start untuk menu.")
         return
+    actual=None
     if not is_owner(user.id):
         try:
             actual=await context.bot.get_chat_member(settings.main_group_id,user.id)
+            reason=await registration_block_reason(actual,user.id)
         except Exception:
-            await update.message.reply_text("Keanggotaan belum bisa dicek. Hubungi staff.")
-            return
-        if not present(actual) or actual.status=="restricted":
-            await update.message.reply_text("Masuk grup utama dan selesaikan verifikasi dahulu.")
-            return
-    code,_=await ensure_registered(user,activate=True,telegram_status=actual.status if not is_owner(user.id) else None)
+            reason="unavailable"
+        if reason:
+            await update.message.reply_text(registration_message(reason));return
+    try:
+        code,_=await ensure_registered(user,activate=True,telegram_status=actual.status if actual else None)
+    except Exception as exc:
+        logging.getLogger(__name__).error("Registration rejected: %s table=%s column=%s",type(exc).__name__,getattr(exc,"table_name",None),getattr(exc,"column_name",None))
+        await update.message.reply_text(registration_message("storage"));return
     await update.message.reply_text(f"Terdaftar · {code}. Buka /start untuk menu.")
 
 

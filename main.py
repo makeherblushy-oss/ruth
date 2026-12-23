@@ -6,7 +6,7 @@ import random
 import traceback
 import secrets
 from telegram.ext import TypeHandler, ApplicationHandlerStop
-from bot.lifecycle import ensure_registered, present, sync_membership
+from bot.lifecycle import ensure_registered, present, sync_membership, text_access
 from datetime import datetime, time as dt_time
 from zoneinfo import ZoneInfo
 from telegram import ChatPermissions, InlineKeyboardButton, InlineKeyboardMarkup, Update
@@ -182,7 +182,7 @@ async def verification_gate_callback(update: Update, context: ContextTypes.DEFAU
             await context.bot.restrict_chat_member(chat_id,user.id,ChatPermissions.all_permissions(),
                 use_independent_chat_permissions=True)
         actual=await context.bot.get_chat_member(chat_id,user.id)
-        if actual.status not in ("member","administrator","creator"):
+        if not text_access(actual):
             await query.answer("Akses belum terbuka. Minta staff periksa izin bot.",show_alert=True)
             return
         code,_=await ensure_registered(user,activate=True,telegram_status=actual.status)

@@ -41,7 +41,7 @@ async def set_dynamic_setting(conn, key: str, value: str) -> None:
 
 from bot.utils.panel_flow import keyboard,valid_panel,begin,flow_valid,call_handler
 from bot.moderation_service import can_target,can_assign,change_restriction,can_manage_mute
-from bot.lifecycle import ensure_registered,present
+from bot.lifecycle import ensure_registered,present,registration_block_reason
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
@@ -154,7 +154,7 @@ async def _import_check(context,ids):
     for tg_id in ids:
         try:
             member=await context.bot.get_chat_member(settings.main_group_id,tg_id)
-            if present(member) and member.status!="restricted" and not member.user.is_bot:
+            if not member.user.is_bot and not await registration_block_reason(member,tg_id):
                 results.append((tg_id,member.user.full_name))
         except Exception:pass
     return results
@@ -398,7 +398,7 @@ async def dashboard_callback(update,context):
             for tg_id,_ in valid:
                 try:
                     member=await context.bot.get_chat_member(settings.main_group_id,tg_id)
-                    if not present(member) or member.status=="restricted":continue
+                    if await registration_block_reason(member,tg_id):continue
                     _,created=await ensure_registered(member.user,activate=True,telegram_status=member.status)
                     added+=int(created);existing+=int(not created)
                 except Exception:continue

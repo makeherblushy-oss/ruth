@@ -8,6 +8,39 @@ def present(member):
         member.status == "restricted" and bool(getattr(member, "is_member", False))
     )
 
+def text_access(member):
+    """A media-only restriction is not a text mute."""
+    return member.status in ("member","administrator","creator") or (
+        member.status=="restricted" and bool(getattr(member,"is_member",False))
+        and getattr(member,"can_send_messages",False) is True
+    )
+
+
+async def registration_block_reason(member,telegram_id):
+    """Do not bypass join verification or a genuine Telegram mute."""
+    if not present(member):
+        return "not_member"
+    async with db.POOL.acquire() as conn:
+        pending=await conn.fetchrow("""SELECT nonce FROM verification_sessions
+            WHERE chat_id=$1 AND telegram_id=$2 AND completed_at IS NULL""",
+            settings.main_group_id,telegram_id)
+    if pending:
+        return "pending_verification"
+    if not text_access(member):
+        return "muted"
+    return None
+
+
+def registration_message(reason):
+    return {
+        "not_member":"Akun Telegram ini belum terdaftar sebagai anggota grup utama. Join grup utama dulu, lalu buka /start.",
+        "pending_verification":"Verifikasi masuk grup belum selesai. Tekan tombol Verifikasi & masuk milikmu di grup. Jika tombol tidak ada, hubungi staff.",
+        "muted":"Akunmu masih dibatasi untuk chat di grup utama. Hubungi pemilik grup atau operator.",
+        "unavailable":"Keanggotaan belum bisa dicek. Coba lagi atau hubungi staff.",
+        "storage":"Pendaftaran belum berhasil disimpan. Hubungi staff; tidak perlu mengulang berkali-kali.",
+    }.get(reason,"Pendaftaran belum selesai. Hubungi staff.")
+
+
 async def ensure_registered(user, *, activate=False, telegram_status=None):
     """Atomic creation/rejoin; never replaces Member ID, name/bio or roles."""
     async with db.POOL.acquire() as conn:

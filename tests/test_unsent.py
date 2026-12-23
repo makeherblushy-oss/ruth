@@ -93,7 +93,9 @@ class TestPublication(unittest.IsolatedAsyncioTestCase):
         self.conf=replace(mf.settings,main_channel_id="@maincircle",menfess_channel_id="@unsentcircle")
         class Store(Conn):
             async def fetch(self,q,*args):return []
-            async def fetchrow(self,q,*args):return {"id":24,"status":"sent"} if getattr(self,"reserved",False) else None
+            async def fetchrow(self,q,*args):
+                if "verification_sessions" in q:return None
+                return {"id":24,"status":"sent"} if getattr(self,"reserved",False) else None
             async def fetchval(self,q,*args):
                 if "RETURNING id" in q:
                     self.reserved=True;return 24

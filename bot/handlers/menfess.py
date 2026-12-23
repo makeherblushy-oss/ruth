@@ -11,6 +11,7 @@ from telegram import InlineKeyboardButton as B, InlineKeyboardMarkup as K
 from telegram.error import BadRequest, Forbidden
 from bot import database as db
 from bot.config import settings
+from bot.lifecycle import registration_block_reason
 from bot.utils.panel_flow import keyboard, valid_panel
 from bot.utils.permissions import get_member_record
 from bot.utils.ui_helper import smart_render, edit_tracked_panel
@@ -73,9 +74,12 @@ async def gate(bot,uid):
                     state="Bot belum punya izin admin"
                 else:
                     member=await bot.get_chat_member(g.id,uid)
-                    if member.status in ("member","administrator","creator"):state="Terverifikasi"
+                    if i==0:
+                        reason=await registration_block_reason(member,uid)
+                        state={None:"Terverifikasi","not_member":"Belum join","pending_verification":"Verifikasi belum selesai","muted":"Akses dibatasi"}[reason]
+                    elif member.status in ("member","administrator","creator"):state="Terverifikasi"
                     elif member.status in ("restricted","kicked"):state="Akses dibatasi"
-                    else:state="Belum join" if i==0 else "Belum subscribe"
+                    else:state="Belum subscribe"
         except Exception:
             log.warning("Unsent membership unavailable for %s",label)
         groups.append(g);states.append(state);urls.append(url)
