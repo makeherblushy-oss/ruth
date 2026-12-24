@@ -47,7 +47,7 @@ setting or the underlying PostgreSQL sequences.
 - 24–25 Desember 2026 (WIB): Member Hub menampilkan tombol **Join Christmas** untuk anggota aktif.
 - Buka PM bot /start → Join Christmas atau /christmas. Setelah event, perintah tetap membuka arsip.
 - Frame PP langsung dari PP Telegram atau foto unggahan (tanpa crop). Photocard, Story, Greeting, Banner dan overlay transparan ada di Christmas Pack lainnya.
-- Hasil dikirim sebagai dokumen PNG; foto sementara tidak mengganti profil. Greeting dan Banner langsung diunduh.
+- Hasil dikirim sebagai dokumen PNG; foto sementara tidak mengganti profil. Greeting dan Banner hanya staff: Panel staff → Agenda & Info → Aset Natal selama event.
 - Unggahan maksimum 10 MB; sesi input berlaku 5 menit. Tidak ada variabel Railway baru, publikasi otomatis, atau perubahan welcome/goodbye dan verifikasi.
 
 ### Sinkronisasi peran

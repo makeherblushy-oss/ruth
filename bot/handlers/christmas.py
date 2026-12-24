@@ -56,8 +56,7 @@ def menu():
 def pack_menu():
     return ("<b>CHRISTMAS PACK</b>\nArtwork Natal lainnya.",
             keyboard([[("Frame PNG", "mem:christmas:overlay:frame"), ("Photocard", "mem:christmas:photocard")],
-                      [("Story", "mem:christmas:story")],
-                      [("Greeting", "mem:christmas:greeting"), ("Banner", "mem:christmas:banner")]], "mem:christmas"))
+                      [("Story", "mem:christmas:story")]], "mem:christmas"))
 
 
 def format_menu(kind):
@@ -214,8 +213,49 @@ async def _own_photo(context, user_id):
     return await _download(context.bot, file_id) if file_id else await _telegram_photo(context, user_id)
 
 
+async def _staff_active(user_id, context):
+    """Live staff authority for official assets, never just an old button."""
+    from bot.utils.permissions import is_owner
+    try:
+        rec=await get_member_record(user_id)
+        if not rec or rec["status"]!="Active":
+            return False
+        actual=await context.bot.get_chat_member(settings.main_group_id,user_id)
+        if await registration_block_reason(actual,user_id) or not text_access(actual):
+            return False
+        if is_owner(user_id):
+            return True
+        return (rec.get("hierarchy_level") or 6)<=5 and actual.status in ("administrator","creator") and (
+            rec.get("role_name")!="Founder" or actual.status=="creator")
+    except Exception:
+        return False
+
+
+def staff_menu():
+    return ("<b>Aset Natal · Staff</b>\nGreeting untuk ucapan resmi; banner untuk pengumuman atau channel. Unduh file ke PM, tidak dipublikasikan otomatis.",
+            keyboard([[("Greeting", "dash:christmas:greeting"), ("Banner", "dash:christmas:banner")]], "dash:agenda"))
+
+
+async def staff_action(query,context,value):
+    if not seasonal():
+        return ("Event Natal sudah tidak aktif.",keyboard([],"dash:agenda"))
+    if not await _staff_active(query.from_user.id,context):
+        return ("Akses khusus staff aktif.",keyboard([],"mem:home"))
+    kind=value.rsplit(":",1)[-1]
+    if kind in STATIC:
+        try:
+            await _send_art(context,query.message.chat_id,query.from_user.id,kind)
+        except PermissionError:
+            return ("Akses khusus staff aktif.",keyboard([],"mem:home"))
+        except Exception as exc:
+            LOGGER.warning("Christmas staff download failed: %s",type(exc).__name__)
+            return ("File belum bisa dikirim. Coba lagi.",staff_menu()[1])
+    return staff_menu()
+
+
 async def _send_art(context, chat_id, user_id, kind, data=None, mode="cover"):
-    if not await _active(user_id, context):
+    gate=_staff_active if kind in STATIC else _active
+    if not await gate(user_id, context):
         raise PermissionError("Akses member tidak aktif.")
     if kind in FORMATS:
         name = FORMATS[kind][1]
@@ -223,7 +263,7 @@ async def _send_art(context, chat_id, user_id, kind, data=None, mode="cover"):
     else:
         name = STATIC[kind][1]
         payload = await asyncio.to_thread((ASSETS / name).read_bytes)
-    if not await _active(user_id, context):
+    if not await gate(user_id, context):
         raise PermissionError("Akses member tidak aktif.")
     await context.bot.send_document(chat_id=chat_id, document=InputFile(payload, filename=f"RUTHLESS_Christmas_{name}"))
 
@@ -265,11 +305,8 @@ async def action(query, context, value):
     if len(parts) == 1 and parts[0] in FORMATS:
         return format_menu(parts[0])
     if len(parts) == 1 and parts[0] in STATIC:
-        try:
-            await _enqueue(context, query.message.chat_id, query.from_user.id, parts[0], None)
-            return menu()
-        except ValueError as exc:
-            return (str(exc), menu()[1])
+        # Stale member panel buttons cannot expose staff-only downloads.
+        return pack_menu()
     if len(parts) == 2 and parts[1] in FORMATS:
         operation, kind = parts
         if operation in {"upload","upload_full"}:
