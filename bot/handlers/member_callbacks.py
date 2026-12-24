@@ -122,6 +122,7 @@ async def _directory_profile(conn,member_id,scope,offset):
 
 
 HELP_ROWS=[
+    ("Buku Panduan","mem:guide",("buku","panduan","tutorial","tutor","help")),
     ("Member Pass","mem:card",("kartu","id","pass","foto","profil")),
     ("Anggota","mem:list:0",("member","anggota","cari","directory")),
     ("Status saya","mem:check",("aktif","verifikasi","status","mute")),
@@ -162,7 +163,7 @@ async def member_callback(update,context):
     if context.user_data.get("unsent_draft"):
         context.user_data["unsent_draft"].pop("input",None)
         context.user_data["unsent_draft"].pop("previewed",None)
-    recovery={"mem:home","mem:help","mem:check","mem:rules","mem:form:complaint","mem:confirm","mem:feedback","mem:form:help_find"}
+    recovery={"mem:home","mem:help","mem:guide","mem:check","mem:rules","mem:form:complaint","mem:confirm","mem:feedback","mem:form:help_find"}
     # Confirm is a recovery action only for a complaint; other writes require
     # a new live check immediately before executing the confirmed operation.
     pending=context.user_data.get("mem_awaiting",{})
@@ -241,7 +242,12 @@ async def member_callback(update,context):
         kb=back("mem:rp")
     elif action=="mem:help":
         text="<b>Bantuan</b>\nSaran dan keluhan dikirim ke staff. Staff dapat melihat identitas pengirim."
-        kb=back("mem:home",[[("Saran","mem:form:suggest"),("Keluhan","mem:form:complaint")],[("Status saya","mem:check"),("Status bantuan","mem:feedback")],[("Lapor anggota","mem:form:report"),("Peraturan","mem:rules")],[("Cari bantuan","mem:form:help_find")]])
+        kb=back("mem:home",[[("Saran","mem:form:suggest"),("Keluhan","mem:form:complaint")],[("Status saya","mem:check"),("Status bantuan","mem:feedback")],[("Lapor anggota","mem:form:report"),("Peraturan","mem:rules")],[("Cari bantuan","mem:form:help_find"),("Buku Panduan","mem:guide")]])
+    elif action=="mem:guide":
+        from bot.utils.guides import send_manual
+        ok=await send_manual(context.bot,chat_id=q.message.chat_id,actor_id=q.from_user.id,edition="member")
+        text="Buku Panduan dikirim ke PM." if ok else "Buku Panduan belum bisa dikirim. Coba lagi nanti."
+        kb=keyboard([[("Buku Panduan","mem:guide")]],"mem:help")
     elif action=="mem:feedback" or action.startswith("mem:feedback:"):
         try: offset=max(0,int(action.rsplit(":",1)[-1])) if action!="mem:feedback" else 0
         except ValueError: offset=0

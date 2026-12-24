@@ -444,11 +444,21 @@ async def dashboard_callback(update,context):
         kb=keyboard([],"dash:agenda")
     elif action=="dash:system":
         text="<b>Sistem</b>\nPeriksa kesehatan bot dan pengaturan.\nWelcome, bye dan verification tetap di sini."
-        rows=[[("Health","dash:health"),("Log","dash:logs")]]
+        rows=[[("Health","dash:health"),("Log","dash:logs")],[("Panduan Staff","dash:guide")]]
         if lev<=4:rows += [[("Welcome","dash:form:welcome"),("Bye","dash:form:bye")],[("Verification","dash:toggle:verification_gate"),("Config","dash:form:config")]]
         if lev<=3:rows.append([("Peraturan","dash:form:rules")])
-        if is_owner(actor.id):rows.append([("Backup","dash:backup")])
+        if is_owner(actor.id):rows.append([("Backup","dash:backup"),("Panduan Operator","dash:guide_operator")])
         kb=keyboard(rows,"dash:home")
+    elif action in ("dash:guide","dash:guide_operator"):
+        from bot.utils.guides import send_manual, staff_guide_edition
+        native=await get_native_role(context.bot,actor.id)
+        edition=staff_guide_edition(operator=is_owner(actor.id),native_status=getattr(native,"status",None),full=action=="dash:guide_operator")
+        if edition is None:
+            text="Akses panduan ini tidak tersedia."
+        else:
+            ok=await send_manual(context.bot,chat_id=q.message.chat_id,actor_id=actor.id,edition=edition)
+            text="Buku Panduan dikirim ke PM." if ok else "Buku Panduan belum bisa dikirim. Coba lagi nanti."
+        kb=keyboard([], "dash:system")
     elif action=="dash:health":
         text=await call_handler(utility.status_cmd,update,context);kb=keyboard([],"dash:system")
     elif action=="dash:logs":

@@ -82,3 +82,9 @@ setting or the underlying PostgreSQL sequences.
 - Original room composition restored in evening color grade with subtle moving snow behind the board; reduced-motion preference respected.
 - Continuous ropes and responsive grouping 4/3/2; polaroids use full original aspect or user's square, portrait 3:4, landscape 4:3 paper format. All formats preserve the entire photo.
 - Optional shape is stored on the same one-photo-per-member record. Additive shape column defaults auto for existing board entries. No changes to Member Pass or prior posts.
+
+## V1.2.12 — Field Manual
+- Member: PM /start → Bantuan → Buku Panduan. Buku member dapat dibuka walau akses member sedang terbatas, setelah identitas terdaftar.
+- Staff: /dashboard → Sistem → Panduan Staff. Pemilik grup aktual mendapat edisi Founder; staff lain mendapat edisi Staff. Operator memiliki tombol Panduan Operator terpisah.
+- File self-contained HTML untuk dibuka offline di browser, pencarian/hashtag, ilustrasi, kuis, bookmark/progres lokal. Tidak ada server, domain, API, variabel Railway, database migration, atau command baru.
+- Untuk update isi, ganti file yang sama di bot/assets/guides/ dengan nama RUTHLESS_PANDUAN_MEMBER.html, RUTHLESS_PANDUAN_STAFF.html, RUTHLESS_PANDUAN_FOUNDER.html, RUTHLESS_PANDUAN_OPERATOR.html. Jangan gabungkan panduan rahasia operator ke edisi member/staff. Tombol tidak perlu diubah. Deploy seperti biasa; salinan lama tidak berubah otomatis.
