@@ -241,14 +241,46 @@ FORM_LABELS={"search":"Nama, @username, Member ID atau Telegram ID","import":"Pa
 FORM_LEVELS={"search":5,"import":1,"addword":4,"delword":4,"importwords":4,"event":4,"announce":4,
     "broadcast":3,"welcome":4,"bye":4,"rules":3,"config":4,"reason":5}
 
-async def _import_check(context,ids):
+IMPORT_REASON_LABELS={
+    "not_member":"Belum menjadi anggota grup utama",
+    "pending_verification":"Gate belum selesai — buka /start",
+    "muted":"Akses chat dibatasi atau masih ada sanksi",
+    "unavailable":"Status Telegram/database belum dapat dicek",
+    "bot":"Akun bot, bukan anggota",
+}
+
+
+async def _import_check(context,ids,*,rejected=None):
     results=[]
     for tg_id in ids:
+        reason=None
         try:
             member=await context.bot.get_chat_member(settings.main_group_id,tg_id)
-            if not member.user.is_bot and not await registration_block_reason(member,tg_id):
+            reason="bot" if member.user.is_bot else await registration_block_reason(member,tg_id)
+            if not reason:
                 results.append((tg_id,member.user.full_name))
-        except Exception:pass
+            elif reason=="pending_verification" and rejected is not None:
+                # Only expose gate state to the operator reviewing import;
+                # do not disclose the nonce or prior permissions.
+                async with db.POOL.acquire() as conn:
+                    session=await conn.fetchrow("""SELECT restriction_state FROM verification_sessions
+                        WHERE chat_id=$1 AND telegram_id=$2 AND completed_at IS NULL""",settings.main_group_id,tg_id)
+                state=session.get("restriction_state") if session else None
+                label=IMPORT_REASON_LABELS[reason]
+                if state:
+                    state_label={
+                        "planned":"pembatasan belum terkonfirmasi",
+                        "applied":"pembatasan diakui Telegram",
+                        "restricted":"pembatasan terverifikasi",
+                        "legacy":"sesi lama",
+                    }.get(state,"sesi tertunda")
+                    label+=f" · {state_label} / Telegram {member.status}"
+                rejected.append((tg_id,label))
+                continue
+        except Exception:
+            reason="unavailable"
+        if reason and rejected is not None:
+            rejected.append((tg_id,IMPORT_REASON_LABELS.get(reason,"Tidak memenuhi syarat")))
     return results
 
 async def dashboard_callback(update,context):
@@ -623,10 +655,15 @@ async def handle_admin_interactive_input(update,context):
         if not items or len(items)>50 or any(not v.isdigit() or len(v)>18 for v in items):
             await update.message.reply_text("Masukkan maksimal 50 Telegram ID angka, bukan username atau Member ID.");return True
         ids=list(dict.fromkeys(map(int,items)))
-        valid=await _import_check(context,ids)
+        rejected=[]
+        valid=await _import_check(context,ids,rejected=rejected)
         flow["ids"]=ids;flow["value"]="import"
         detail="\n".join(f"{html.escape(name[:40])} · {tg_id}" for tg_id,name in valid[:10])
-        text=f"<b>Preview import</b>\nTerverifikasi: {len(valid)}/{len(ids)}\n{detail}\nID lama tetap, yang tidak memenuhi syarat dilewati."
+        blocked="\n".join(f"{tg_id} · {html.escape(reason)}" for tg_id,reason in rejected[:10])
+        text=f"<b>Preview import</b>\nTerverifikasi: {len(valid)}/{len(ids)}\n{detail}"
+        if blocked:
+            text+=f"\n\n<b>Belum memenuhi syarat</b>\n{blocked}"
+        text+="\n\nID lama tetap. Verifikasi ulang sebelum menyimpan."
     else:
         flow["value"]=val;text="<b>Konfirmasi</b>\n"+html.escape(val)
         if kind=="reason":text=f"<b>{flow['act'].upper()}</b>\n"+html.escape(val)

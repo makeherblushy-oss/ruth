@@ -1,3 +1,4 @@
+import asyncio
 import html
 import io
 import json
@@ -94,6 +95,39 @@ async def _safe_join_log(context, text):
         logger.warning("Gagal mengirim log join/out")
 
 
+def _gate_error_category(exc):
+    """Useful Telegram diagnosis without logging raw tokens or API payloads."""
+    # Avoid exposing raw exception details in the log channel.
+    message = str(exc).lower()
+    if any(x in message for x in ("not enough rights", "chat_admin_required", "need administrator", "not an administrator", "administrator rights", "not enough permissions", "right_forbidden")):
+        return "hak admin bot kurang (cek Membatasi Anggota)"
+    if any(x in message for x in ("user not found", "participant_id_invalid", "member not found")):
+        return "anggota tidak dapat ditemukan"
+    if any(x in message for x in ("chat not found", "bot is not a member", "bot was kicked")):
+        return "akses bot ke grup belum tersedia"
+    if "timed out" in message or "timeout" in message:
+        return "Telegram timeout"
+    if "gate restriction not verified" in message:
+        return "Telegram belum melaporkan pembatasan"
+    if "gate restriction rejected" in message:
+        return "Telegram menolak pembatasan"
+    return type(exc).__name__
+
+
+async def _confirm_gate_restriction(bot,chat_id,telegram_id):
+    # Telegram can briefly return the old member status immediately after
+    # restrictChatMember. Retry read-only status, never repeat the mute.
+    for attempt in range(3):
+        actual=await bot.get_chat_member(chat_id,telegram_id)
+        if classify_membership(actual)=="Restricted":
+            return actual
+        if not present(actual):
+            break
+        if attempt<2:
+            await asyncio.sleep(.35)
+    raise RuntimeError("Gate restriction not verified")
+
+
 async def track_chat_member_updates(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     cmu=update.chat_member
     if not cmu or not update.effective_chat or update.effective_chat.id!=settings.main_group_id or db.POOL is None:
@@ -140,34 +174,72 @@ async def track_chat_member_updates(update: Update, context: ContextTypes.DEFAUL
             return
         if not existing and gate and not is_owner(user.id) and new.status not in ("administrator","creator"):
             nonce=secrets.token_hex(8)
+            stage="sesi gate"
             try:
                 async with membership_operation_lock(user.id) as conn:
+                    stage="cek sanksi"
                     if await active_sanction(conn,user.id):return
+                    stage="cek anggota aktual"
                     actual=await context.bot.get_chat_member(chat_id,user.id)
                     if not text_access(actual):return
                     # Durable intent BEFORE touching Telegram. A failed database
                     # write never leaves a new member muted without a session.
                     from bot.moderation_service import _snapshot
                     previous=json.dumps(_snapshot(actual))
+                    stage="simpan sesi"
                     await conn.execute("""INSERT INTO verification_sessions
                         (chat_id,telegram_id,nonce,restriction_state,previous_permissions) VALUES($1,$2,$3,'planned',$4)
                         ON CONFLICT(chat_id,telegram_id) DO UPDATE SET
                         nonce=EXCLUDED.nonce,created_at=NOW(),completed_at=NULL,restriction_state='planned',
                         previous_permissions=EXCLUDED.previous_permissions""",
                         chat_id,user.id,nonce,previous)
-                    await context.bot.restrict_chat_member(chat_id,user.id,ChatPermissions.no_permissions(),
+                    stage="batasi anggota Telegram"
+                    acknowledged=await context.bot.restrict_chat_member(chat_id,user.id,ChatPermissions.no_permissions(),
                         use_independent_chat_permissions=True)
-                    actual=await context.bot.get_chat_member(chat_id,user.id)
-                    if classify_membership(actual)!="Restricted":
-                        raise RuntimeError("Gate restriction not verified")
+                    if acknowledged is False:
+                        raise RuntimeError("Gate restriction rejected")
+                    # Record an explicit positive Telegram acknowledgement before
+                    # the follow-up read. If that read times out, this is not an
+                    # unknown 'planned' mute: the bot knows it performed it.
+                    if acknowledged is True:
+                        stage="simpan bukti pembatasan"
+                        await conn.execute("""UPDATE verification_sessions SET restriction_state='applied'
+                            WHERE chat_id=$1 AND telegram_id=$2 AND nonce=$3 AND restriction_state='planned'""",
+                            chat_id,user.id,nonce)
+                    stage="cek pembatasan aktual"
+                    await _confirm_gate_restriction(context.bot,chat_id,user.id)
+                    stage="simpan status gate"
                     await conn.execute("""UPDATE verification_sessions SET restriction_state='restricted'
                         WHERE chat_id=$1 AND telegram_id=$2 AND nonce=$3""",chat_id,user.id,nonce)
+                stage="kirim tombol verifikasi"
                 await context.bot.send_message(chat_id,
                     f"Hai, {user.mention_html()}. Verifikasi untuk mendapatkan Member ID dan membuka akses.",
                     reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Verifikasi & masuk",callback_data=f"vgate:{nonce}:{user.id}")]]),
                     parse_mode="HTML")
-            except Exception:
-                await _safe_join_log(context,f"Gate gagal untuk {user.mention_html()}. Minta anggota buka /start; periksa status aktual sebelum memulihkan akses.")
+            except Exception as exc:
+                category=_gate_error_category(exc)
+                logger.warning("Gate gagal stage=%s error=%s",stage,category)
+                await _safe_join_log(context,
+                    f"<b>Gate gagal</b> · {user.mention_html()}\n"
+                    f"Tahap: {html.escape(stage)}\nPenyebab: {html.escape(category)}\n"
+                    "Minta anggota buka /start. Cek pembatasan Telegram dan sanksi sebelum pemulihan.")
+                # If the gate was durably created but the next step failed,
+                # issue its existing token only (never create a second session,
+                # unmute, or retry a native restriction). If the initial send
+                # timed out, avoid a potentially duplicated group prompt.
+                if stage != "kirim tombol verifikasi":
+                    try:
+                        async with db.POOL.acquire() as conn:
+                            session=await pending_gate(conn,user.id)
+                        if session and session["nonce"]==nonce:
+                            await context.bot.send_message(chat_id,
+                                f"{user.mention_html()}, verifikasi masuk belum selesai. "
+                                "Gunakan tombol ini atau buka /start di PM Devon.",
+                                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(
+                                    "Verifikasi & masuk",callback_data=f"vgate:{nonce}:{user.id}")]]),
+                                parse_mode="HTML")
+                    except Exception:
+                        logger.warning("Tombol pemulihan gate tidak terkirim")
         else:
             reason=await registration_block_reason(new,user.id)
             if reason:return
@@ -208,6 +280,7 @@ async def verification_gate_callback(update: Update, context: ContextTypes.DEFAU
     # Private recovery uses the SAME group-bound nonce and the same Telegram UID.
     if len(parts)!=3 or not parts[2].isdigit() or user.id!=int(parts[2]) or query.message.chat_id not in (chat_id,user.id):
         await query.answer("Tombol ini bukan untuk kamu.",show_alert=True);return
+    stage="baca sesi"
     try:
         async with membership_operation_lock(user.id) as conn:
             session=await conn.fetchrow("""SELECT nonce,completed_at,created_at,restriction_state,previous_permissions
@@ -219,31 +292,46 @@ async def verification_gate_callback(update: Update, context: ContextTypes.DEFAU
             record=await get_member_record(user.id)
             if record and record["status"]=="Banned":
                 await query.answer("Ada sanksi aktif. Hubungi staff.",show_alert=True);return
+            stage="cek status Telegram"
             actual=await context.bot.get_chat_member(chat_id,user.id)
             if not present(actual):
                 await query.answer("Kamu bukan anggota aktif grup ini.",show_alert=True);return
             if not text_access(actual):
                 # A planned/unknown restriction could be unrelated to the gate.
-                # Only a confirmed gate (or genuine legacy pending session)
-                # can release native text mute. Operator must review other cases.
-                if session.get("restriction_state","legacy") not in ("restricted","legacy"):
-                    await query.answer("Status verifikasi perlu diperiksa staff. Jangan ulangi mute/unmute.",show_alert=True);return
+                # A positively acknowledged bot restriction is recoverable even
+                # if the subsequent read failed. An unknown 'planned' mute
+                # remains staff-only, as does any active sanction.
+                if session.get("restriction_state","legacy") not in ("restricted","applied","legacy"):
+                    await query.answer("Gate tertunda dan izin chat masih terkunci. Minta staff (operator/Founder) cek pembatasan Telegram; jangan ulangi mute/unmute.",show_alert=True);return
                 from bot.moderation_service import _restore_permissions
                 perms=await _restore_permissions(context.bot,chat_id,session.get("previous_permissions"))
                 if not perms.can_send_messages:
                     await query.answer("Izin grup belum mengizinkan chat. Hubungi staff.",show_alert=True);return
+                stage="pulihkan izin Telegram"
                 await context.bot.restrict_chat_member(chat_id,user.id,perms,use_independent_chat_permissions=True)
+            stage="cek akses setelah verifikasi"
             actual=await context.bot.get_chat_member(chat_id,user.id)
+            if not text_access(actual):
+                for attempt in range(2):
+                    if not present(actual):break
+                    await asyncio.sleep(.35)
+                    actual=await context.bot.get_chat_member(chat_id,user.id)
+                    if text_access(actual):break
             if not text_access(actual):
                 await query.answer("Akses belum terbuka. Minta staff periksa izin bot.",show_alert=True);return
             if await active_sanction(conn,user.id):
                 await query.answer("Ada proses moderasi. Hubungi staff.",show_alert=True);return
+            stage="simpan Member ID"
             code,_=await ensure_registered(user,activate=True,telegram_status=actual.status)
+            stage="selesaikan sesi"
             await conn.execute("""UPDATE verification_sessions SET completed_at=NOW(),restriction_state='completed'
                 WHERE chat_id=$1 AND telegram_id=$2 AND nonce=$3 AND completed_at IS NULL""",chat_id,user.id,parts[1])
             await sync_membership(user.id,"Active")
-    except Exception:
-        await query.answer("Verifikasi belum selesai. Coba lagi atau hubungi staff.",show_alert=True);return
+    except Exception as exc:
+        category=_gate_error_category(exc)
+        logger.warning("Gate callback gagal stage=%s error=%s",stage,category)
+        await _safe_join_log(context,f"<b>Verifikasi gagal</b> · {user.mention_html()}\nTahap: {html.escape(stage)}\nPenyebab: {html.escape(category)}")
+        await query.answer(f"Verifikasi belum selesai ({stage}). Hubungi staff.",show_alert=True);return
     await query.answer("Verifikasi berhasil")
     try:
         await query.edit_message_text(f"Member ID: {code} · Akses terbuka. Selamat datang, {user.first_name}!")
