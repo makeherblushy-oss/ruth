@@ -67,9 +67,12 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if rec.get("status") == "Banned" and not is_owner(user.id):
         await update.message.reply_text("Akun dibatasi. Hubungi staff untuk review.")
         return
-    if getattr(context,"args",None) and context.args[0]=="unsent":
+    if getattr(context,"args",None) and context.args[0]=="christmas":
+        from bot.handlers import christmas
+        await christmas.cmd(update,context);return
+    if getattr(context,"args",None) and context.args[0] in ("unsent","unsent_christmas"):
         from bot.handlers.menfess import cmd
-        await cmd(update,context);return
+        await cmd(update,context,christmas=context.args[0]=="unsent_christmas");return
     context.user_data.pop("mem_awaiting",None)
     context.user_data.pop("admin_awaiting",None)
     if context.user_data.get("unsent_draft"):context.user_data["unsent_draft"].pop("input",None)

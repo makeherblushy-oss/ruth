@@ -295,6 +295,18 @@ async def init_db() -> None:
                 finished_at TIMESTAMPTZ
             );
             CREATE INDEX IF NOT EXISTS menfess_posts_sender ON menfess_posts(telegram_id, created_at DESC);
+            CREATE TABLE IF NOT EXISTS christmas_board (
+                event_year SMALLINT NOT NULL CHECK(event_year=2026),
+                user_id INT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                kind VARCHAR(8) NOT NULL DEFAULT 'solo' CHECK(kind IN ('solo','together')),
+                shape VARCHAR(12) NOT NULL DEFAULT 'auto',
+                caption VARCHAR(120) NOT NULL CHECK(char_length(btrim(caption)) BETWEEN 1 AND 120),
+                photo BYTEA NOT NULL CHECK(octet_length(photo) BETWEEN 1 AND 160000),
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                PRIMARY KEY(event_year,user_id)
+            );
+            ALTER TABLE christmas_board ADD COLUMN IF NOT EXISTS shape VARCHAR(12) NOT NULL DEFAULT 'auto';
             CREATE TABLE IF NOT EXISTS member_feedback (
                 id BIGSERIAL PRIMARY KEY, telegram_id BIGINT NOT NULL, kind TEXT NOT NULL,
                 body TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'Open', created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),

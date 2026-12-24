@@ -12,12 +12,29 @@ from telegram.error import BadRequest, Forbidden
 from bot import database as db
 from bot.config import settings
 from bot.lifecycle import registration_block_reason
+from bot.handlers.christmas import seasonal
 from bot.utils.panel_flow import keyboard, valid_panel
 from bot.utils.permissions import get_member_record
 from bot.utils.ui_helper import smart_render, edit_tracked_panel
 
 log=logging.getLogger(__name__)
-CATEGORIES={"someone":"To Someone","thanks":"Appreciation","night":"Late Night","random":"Random"}
+CATEGORIES={"someone":"To Someone","thanks":"Appreciation","night":"Late Night","random":"Random",
+            "christmas":"Christmas · untuk semua","christmas_someone":"Christmas · To Someone"}
+CHRISTMAS_CATEGORIES={"christmas","christmas_someone"}
+REGULAR_CATEGORIES=set(CATEGORIES)-CHRISTMAS_CATEGORIES
+EVENT_CLOSED="Christmas Unsent sudah selesai. Draft tidak diterbitkan."
+
+
+def christmas_draft(d):
+    return bool(d and d.get("category") in CHRISTMAS_CATEGORIES)
+
+
+def needs_recipient(d):
+    return d.get("category") in {"someone","christmas_someone"}
+
+
+def draft_home(d):
+    return "mf:christmas" if christmas_draft(d) and seasonal() else "mf:home"
 KEY="unsent_draft"
 LIMIT=10*1024*1024
 DRAFT_TTL=900
@@ -110,8 +127,8 @@ async def gate(bot,uid):
         return None,heading+"\n"+checklist+footer,links
     return groups[2],None,links
 
-def blocked_menu(links):
-    return K([*links,[B("Cek ulang",callback_data="mf:home")],[B("Kirimanku",callback_data="mf:history")],[B("Kembali",callback_data="mem:home")]])
+def blocked_menu(links,retry="mf:home"):
+    return K([*links,[B("Cek ulang",callback_data=retry)],[B("Kirimanku",callback_data="mf:history")],[B("Kembali",callback_data="mem:home")]])
 
 def home_panel(ch,links=()):
     # Join links and verification status belong ONLY on blocked_menu.
@@ -121,6 +138,26 @@ def home_panel(ch,links=()):
             "Kirim pesan anonim. Foto dan lagu opsional. Hindari data pribadi dalam pesan/media.\n"
             "Identitas pengirim hanya dapat diaudit operator/pemilik grup jika ada laporan.\n"
             "Draft sementara: 15 menit sejak perubahan terakhir, hilang saat bot restart.",K(rows))
+
+
+
+def christmas_panel(d=None):
+    if not seasonal():
+        text,kb=home_panel(None)
+        return "Christmas Unsent sudah selesai.\n\n"+text,kb
+    rows=[]
+    if d:rows.append([("Lanjut draft","mf:draft")])
+    rows.extend([[("Tulis ucapan Natal","mf:christmas_new")],
+                 [("Kirimanku","mf:history")]])
+    return ("<b>RUTHLESS / CHRISTMAS UNSENT</b> 🎄\n"
+            "24–25 Desember 2026 · WIB\n\n"
+            "Sampaikan ucapan Natal untuk semua atau satu member, secara anonim. "
+            "Foto dan lagu opsional.\nDraft sementara: 15 menit.",keyboard(rows,"mem:christmas"))
+
+
+def expired_christmas_panel():
+    return EVENT_CLOSED+"\nSimpan isi draft dan ubah menjadi menfess biasa, atau hapus.",keyboard(
+        [[("Ubah ke menfess biasa","mf:regularize")],[("Hapus draft","mf:discard")]],"mf:home")
 
 
 async def resolve_recipient(bot,sender_id,value):
@@ -146,19 +183,21 @@ def draft(context):
         context.user_data.pop(KEY,None);return None
     return d
 
-def fresh(context):
+def fresh(context,christmas=False):
     context.user_data.pop("mem_awaiting",None);context.user_data.pop("admin_awaiting",None)
-    d={"key":secrets.token_hex(12),"expires":monotonic()+DRAFT_TTL,"category":"random","body":"","photo":None,"audio":None,"song":None,"recipient":None}
+    d={"key":secrets.token_hex(12),"expires":monotonic()+DRAFT_TTL,"category":"christmas" if christmas else "random","body":"","photo":None,"audio":None,"song":None,"recipient":None}
     context.user_data[KEY]=d
     return d
 
-def categories(back="mf:home"):
+def categories(back="mf:home",christmas=False):
+    if christmas:
+        return keyboard([[("Untuk semua","mf:cat:christmas"),("To Someone","mf:cat:christmas_someone")]],back)
     return keyboard([[("To Someone","mf:cat:someone"),("Appreciation","mf:cat:thanks")],
                      [("Late Night","mf:cat:night"),("Random","mf:cat:random")]],back)
 
 def summary(d):
     target=d.get("recipient")
-    recipient_line=("\nUntuk: @"+html.escape(target["username"]) if target else "\nUntuk: belum dipilih") if d["category"]=="someone" else ""
+    recipient_line=("\nUntuk: @"+html.escape(target["username"]) if target else "\nUntuk: belum dipilih") if needs_recipient(d) else ""
     return (f"<b>{CATEGORIES[d['category']]}</b>"+recipient_line+"\n"+
         (html.escape(d["body"]) if d["body"] else "<i>Belum ada pesan.</i>")+
         "\n\nFoto: "+("terlampir" if d["photo"] else "opsional")+
@@ -166,8 +205,9 @@ def summary(d):
         "\nAnonim · langsung terbit setelah konfirmasi.\nDraft sementara · 15 menit, tidak bertahan saat restart.")
 
 def draft_keyboard(d):
+    if christmas_draft(d) and not seasonal():return expired_christmas_panel()[1]
     rows=[[("Ubah teks" if d["body"] else "Tulis teks","mf:edit:body"),("Kategori","mf:category")]]
-    if d["category"]=="someone":rows.append([("Ubah penerima" if d.get("recipient") else "Pilih penerima","mf:edit:recipient")])
+    if needs_recipient(d):rows.append([("Ubah penerima" if d.get("recipient") else "Pilih penerima","mf:edit:recipient")])
     rows.append([("Tambah foto" if not d["photo"] else "Ganti foto","mf:edit:photo"),
                  ("Tambah lagu" if not (d["audio"] or d["song"]) else "Ganti lagu","mf:edit:song")])
     clear=[]
@@ -175,10 +215,15 @@ def draft_keyboard(d):
     if d["song"] or d["audio"]:clear.append(("Hapus lagu","mf:clear:song"))
     if clear:rows.append(clear)
     rows.append([("Preview & kirim","mf:preview"),("Hapus draft","mf:discard")])
-    return keyboard(rows,"mf:home")
+    return keyboard(rows,draft_home(d))
 
 BODY_PROMPT="<b>Tulis menfess</b>\nKetik pesan langsung, atau kirim satu foto dengan caption. Lagu bisa ditambah setelahnya. Maksimum 600 karakter."
+CHRISTMAS_BODY_PROMPT="<b>Tulis ucapan Natal</b> 🎄\nKetik ucapan atau kirim satu foto ber-caption. Lagu bisa ditambah sesudahnya. Maksimum 600 karakter."
 RECIPIENT_PROMPT="<b>To Someone</b>\nKetik @username member yang dituju. Username penerima tampil di channel; identitas pengirim tetap anonim."
+
+def body_prompt(d):
+    return CHRISTMAS_BODY_PROMPT if christmas_draft(d) else BODY_PROMPT
+
 
 async def clear_preview(context,chat_id):
     """Remove the extra private photo used for a two-item preview, never a public post."""
@@ -215,7 +260,7 @@ async def history_panel(uid):
     return text,K([*buttons,[B("Kembali",callback_data="mf:home")]])
 
 
-async def cmd(update,context):
+async def cmd(update,context,christmas=False):
     if not update.message or not update.effective_user:return
     if update.effective_chat.type!="private":
         me=await context.bot.get_me()
@@ -227,8 +272,14 @@ async def cmd(update,context):
         d.pop("input",None);d.pop("previewed",None)
     context.user_data.pop("mem_awaiting",None);context.user_data.pop("admin_awaiting",None)
     ch,err,links=await gate(context.bot,update.effective_user.id)
-    text,kb=(err,blocked_menu(links)) if err else home_panel(ch,links)
-    if not err and d:kb=K([[B("Lanjut draft",callback_data="mf:draft")],*kb.inline_keyboard])
+    if err:
+        text,kb=err,blocked_menu(links,"mf:christmas" if christmas and seasonal() else "mf:home")
+    elif christmas and seasonal():
+        text,kb=christmas_panel(d)
+    else:
+        text,kb=home_panel(ch,links)
+        if christmas:text="Christmas Unsent sudah selesai.\n\n"+text
+        if d:kb=K([[B("Lanjut draft",callback_data="mf:draft")],*kb.inline_keyboard])
     sent=await update.message.reply_text(text,parse_mode="HTML",reply_markup=kb)
     context.user_data.update(ui_panel_msg_id=sent.message_id,ui_panel_chat_id=sent.chat_id)
 
@@ -256,7 +307,7 @@ async def handle_input(update,context):
             d["recipient"]=recipient
             if not d["body"]:
                 d["input"]="body";d["expires"]=monotonic()+DRAFT_TTL
-                await edit_tracked_panel(context,msg,BODY_PROMPT,keyboard([],"mf:draft"))
+                await edit_tracked_panel(context,msg,body_prompt(d),keyboard([],"mf:draft"))
                 d["panel"]=context.user_data.get("ui_panel_msg_id")
                 return True
     elif kind=="body":
@@ -287,22 +338,26 @@ async def handle_input(update,context):
     await edit_tracked_panel(context,msg,summary(d),draft_keyboard(d))
     return True
 
-def unsent_bot_link(username):
+def unsent_bot_link(username,christmas=False):
     if username and re.fullmatch(r"[A-Za-z0-9_]{1,32}",username):
-        return f"https://t.me/{username}?start=unsent"
+        return f"https://t.me/{username}?start={'unsent_christmas' if christmas else 'unsent'}"
     return None
 
 
 def post_text(d,pid=None,bot_username=None):
     """Public editorial caption; the internal audit ID never appears on channel."""
     target=d.get("recipient")
-    if d["category"]=="someone" and target:
+    if christmas_draft(d):
+        header="🎄 <b>CHRISTMAS / UNSENT</b>\n"
+        if needs_recipient(d) and target:header+=f"Untuk: @{html.escape(target['username'])}\n"
+        header+="\n"
+    elif needs_recipient(d) and target:
         header=f"<b>To:</b> @{html.escape(target['username'])}\n\n"
     elif d["category"] in ("thanks","night"):
         header=f"<b>{CATEGORIES[d['category']]}</b>\n\n"
     else:
         header=""
-    link=unsent_bot_link(bot_username)
+    link=unsent_bot_link(bot_username,christmas_draft(d))
     footer=(f'<i>Send yours via <a href="{link}">@{html.escape(bot_username)}</a>.</i>'
         if link else "<i>Send yours via Ruthless.</i>")
     return header+html.escape(d["body"])+"\n\n"+footer
@@ -354,6 +409,7 @@ async def save_delivery(pid,state,message_id=None,audio_id=None,finished=True):
 
 
 async def publish(bot,uid,d,ch):
+    if christmas_draft(d) and not seasonal():return EVENT_CLOSED
     if not d["body"].strip() or len(d["body"].encode("utf-16-le"))//2>600:return "Isi teks menfess 1–600 karakter dahulu."
     try:
         if await blocked_word(d["body"]):
@@ -367,13 +423,14 @@ async def publish(bot,uid,d,ch):
         try:
             ch,err,_=await gate(bot,uid)
             if err:return err
-            if d["category"]=="someone":
+            if needs_recipient(d):
                 target=d.get("recipient")
                 actual=await resolve_recipient(bot,uid,target["username"]) if target else None
                 if not actual or actual["id"]!=target["id"]:
                     return "Penerima tidak valid atau username berubah. Pilih penerima lagi."
                 d["recipient"]=actual
         except Exception:return "Database belum bisa memeriksa keanggotaan. Coba lagi."
+        if christmas_draft(d) and not seasonal():return EVENT_CLOSED
         try:
             pid,err=await reserve(uid,d,ch)
         except Exception:
@@ -386,10 +443,18 @@ async def publish(bot,uid,d,ch):
         combined=bool(audio and d["photo"])
         try:
             me=await bot.get_me()
+            # Event can end during membership or reservation work. Never initiate
+            # a Christmas publication outside its window. The old key remains
+            # accounted for and a fresh key is used only with explicit conversion.
+            live=seasonal()
+            if christmas_draft(d) and not live:
+                await save_delivery(pid,"failed")
+                d["key"]=secrets.token_hex(12)
+                return EVENT_CLOSED
             buttons=[]
             if d["song"]:buttons.append(B("Dengarkan",url=d["song"]))
-            bot_link=unsent_bot_link(getattr(me,"username",None))
-            if bot_link:buttons.append(B("Kirim menfess",url=bot_link))
+            bot_link=unsent_bot_link(getattr(me,"username",None),christmas_draft(d))
+            if bot_link:buttons.append(B("🎄 Kirim menfess" if live else "Kirim menfess",url=bot_link))
             kb=K([buttons]) if buttons else None
             caption=post_text(d,pid,getattr(me,"username",None))
             if d["photo"]:
@@ -476,36 +541,58 @@ async def callback(update,context):
         action="mf:home"
     ch,err,links=await gate(context.bot,uid)
     if err:
-        await smart_render(q,context,err,blocked_menu(links));return
-    if action=="mf:home":
+        retry="mf:christmas" if seasonal() and (action.startswith("mf:christmas") or christmas_draft(d)) else "mf:home"
+        await smart_render(q,context,err,blocked_menu(links,retry));return
+    if action.startswith("mf:christmas") and not seasonal():
+        text,kb=home_panel(ch,links)
+        text="Christmas Unsent sudah selesai.\n\n"+text
+        if d:kb=K([[B("Lanjut draft",callback_data="mf:draft")],*kb.inline_keyboard])
+    elif action=="mf:christmas":
+        text,kb=christmas_panel(d)
+    elif action=="mf:home":
         text,kb=home_panel(ch,links)
         if d:kb=K([[B("Lanjut draft",callback_data="mf:draft")],*kb.inline_keyboard])
-    elif action in ("mf:new","mf:discard"):
+    elif action in ("mf:new","mf:christmas_new","mf:discard"):
+        is_christmas=action=="mf:christmas_new"
+        back="mf:christmas" if is_christmas else "mf:home"
         if d:
-            confirm="mf:new_confirm" if action=="mf:new" else "mf:discard_confirm"
+            confirm={"mf:new":"mf:new_confirm","mf:christmas_new":"mf:christmas_new_confirm",
+                     "mf:discard":"mf:discard_confirm"}[action]
             text="Draft lama belum dikirim. Hapus draft ini?"
-            kb=keyboard([[("Ya, hapus draft",confirm),("Lanjut draft","mf:draft")]],"mf:home")
-        elif action=="mf:new":
-            fresh(context);text="<b>Unsent</b>\nPilih kategori pesan.";kb=categories()
+            kb=keyboard([[("Ya, hapus draft",confirm),("Lanjut draft","mf:draft")]],back)
+        elif action!="mf:discard":
+            d=fresh(context,is_christmas)
+            text="<b>Christmas Unsent</b> 🎄\nUcapan untuk siapa?" if is_christmas else "<b>Unsent</b>\nPilih kategori pesan."
+            kb=categories(back,christmas=is_christmas)
         else:
             text,kb=home_panel(ch,links)
-    elif action=="mf:new_confirm":
-        fresh(context);text="<b>Unsent</b>\nPilih kategori pesan.";kb=categories()
+    elif action in ("mf:new_confirm","mf:christmas_new_confirm"):
+        is_christmas=action=="mf:christmas_new_confirm"
+        d=fresh(context,is_christmas)
+        text="<b>Christmas Unsent</b> 🎄\nUcapan untuk siapa?" if is_christmas else "<b>Unsent</b>\nPilih kategori pesan."
+        kb=categories(draft_home(d),christmas=is_christmas)
     elif not d:
         text="Draft habis atau bot baru dimulai ulang. Tulis menfess lagi.";kb=keyboard([[("Tulis menfess","mf:new")]],"mf:home")
-    elif action.startswith("mf:cat:") and action.split(":")[-1] in CATEGORIES:
+    elif action=="mf:regularize" and christmas_draft(d) and not seasonal():
+        # Keep the user's original text, photo, soundtrack and recipient.
+        d["category"]="someone" if needs_recipient(d) else "random"
+        d["expires"]=monotonic()+DRAFT_TTL
+        text=summary(d);kb=draft_keyboard(d)
+    elif christmas_draft(d) and not seasonal():
+        text,kb=expired_christmas_panel()
+    elif action.startswith("mf:cat:") and action.split(":")[-1] in (CHRISTMAS_CATEGORIES if christmas_draft(d) else REGULAR_CATEGORIES):
         category=action.split(":")[-1];d["category"]=category;d["expires"]=monotonic()+DRAFT_TTL
-        if category!="someone":d["recipient"]=None
-        if category=="someone" and not d.get("recipient"):
+        if not needs_recipient(d):d["recipient"]=None
+        if needs_recipient(d) and not d.get("recipient"):
             d["input"]="recipient";d["panel"]=q.message.message_id;text=RECIPIENT_PROMPT;kb=keyboard([],"mf:draft")
         elif not d["body"]:
-            d["input"]="body";d["panel"]=q.message.message_id;text=BODY_PROMPT;kb=keyboard([],"mf:draft")
+            d["input"]="body";d["panel"]=q.message.message_id;text=body_prompt(d);kb=keyboard([],"mf:draft")
         else:text=summary(d);kb=draft_keyboard(d)
     elif action=="mf:category":
-        text="Pilih kategori.";kb=categories("mf:draft")
+        text="Pilih kategori.";kb=categories("mf:draft",christmas=christmas_draft(d))
     elif action.startswith("mf:edit:") and action.split(":")[-1] in ("body","photo","song","recipient"):
         kind=action.split(":")[-1];d["input"]=kind;d["panel"]=q.message.message_id
-        text={"body":BODY_PROMPT,"recipient":RECIPIENT_PROMPT,
+        text={"body":body_prompt(d),"recipient":RECIPIENT_PROMPT,
               "photo":"Kirim satu foto. Pastikan tidak ada identitas yang tidak ingin dipublikasikan.",
               "song":"Kirim link Spotify/YouTube atau satu MP3/M4A maksimal 10 MB yang boleh dibagikan."}[kind]
         kb=keyboard([],"mf:draft")
@@ -515,7 +602,7 @@ async def callback(update,context):
         else:d["song"]=None;d["audio"]=None
         text=summary(d);kb=draft_keyboard(d)
     elif action=="mf:preview":
-        if d["category"]=="someone" and not d.get("recipient"):text="Pilih @username penerima dahulu.";kb=draft_keyboard(d)
+        if needs_recipient(d) and not d.get("recipient"):text="Pilih @username penerima dahulu.";kb=draft_keyboard(d)
         elif not d["body"]:text="Isi teks dahulu.";kb=draft_keyboard(d)
         else:
             me=await context.bot.get_me()
@@ -523,7 +610,7 @@ async def callback(update,context):
 
             rows=[]
             if d["song"]:rows.append([B("Dengarkan",url=d["song"])])
-            rows.extend([[B("Terbitkan sekarang",callback_data=f"mf:send:{d['key']}"),B("Edit lagi",callback_data="mf:draft")],[B("Kembali",callback_data="mf:home")]])
+            rows.extend([[B("Terbitkan sekarang",callback_data=f"mf:send:{d['key']}"),B("Edit lagi",callback_data="mf:draft")],[B("Kembali",callback_data=draft_home(d))]])
             kb=K(rows)
             # Render actual media in private preview; no channel interaction yet.
             if d["photo"] or d["audio"]:
@@ -564,10 +651,14 @@ async def callback(update,context):
             # A click is explicit publication authorization; never forward user message.
             text=await publish(context.bot,uid,d,ch)
             # Preserve draft if validation failed, otherwise one-shot token is reserved.
-            if text.startswith(("Isi teks","Ada kata","Audio tidak","Lengkapi akses","Keanggotaan","Batas","Bot belum","Konfigurasi","Member belum","Unsent belum","Grup utama","Channel utama","Channel Unsent","Database belum","Penerima")):
+            if text.startswith(EVENT_CLOSED):
+                text,kb=expired_christmas_panel()
+            elif text.startswith(("Isi teks","Ada kata","Audio tidak","Lengkapi akses","Keanggotaan","Batas","Bot belum","Konfigurasi","Member belum","Unsent belum","Grup utama","Channel utama","Channel Unsent","Database belum","Penerima")):
                 kb=keyboard([[("Edit lagi","mf:draft")]],"mf:home")
             else:
-                context.user_data.pop(KEY,None);kb=keyboard([[("Kirimanku","mf:history"),("Tulis lagi","mf:new")]],"mf:home")
+                context.user_data.pop(KEY,None)
+                next_action="mf:christmas_new" if christmas_draft(d) and seasonal() else "mf:new"
+                kb=keyboard([[("Kirimanku","mf:history"),("Tulis lagi",next_action)]],draft_home(d))
     else:
         text=summary(d);kb=draft_keyboard(d)
     msg=await smart_render(q,context,text,kb)

@@ -24,12 +24,14 @@ from bot import database as db
 from bot.config import settings
 from bot.handlers import (
     christmas,
+    christmas_board,
     circle,
     dashboard,
     filter_system,
     greetings,
     member,
     member_callbacks,
+    member_codes,
     menfess,
     moderation,
     roleplay,
@@ -254,6 +256,7 @@ async def cancel_interactive_on_command(update,context):
     """Recognized or unknown PM commands end pending inputs, not saved drafts."""
     context.user_data.pop("mem_awaiting",None)
     context.user_data.pop("admin_awaiting",None)
+    context.user_data.pop("member_code_compaction_preview",None)
     if context.user_data.get("unsent_draft"):
         context.user_data["unsent_draft"].pop("input",None)
         context.user_data["unsent_draft"].pop("previewed",None)
@@ -266,7 +269,7 @@ async def route_interactive_text_inputs(update: Update, context: ContextTypes.DE
     if getattr(update.message,"document",None):
         from bot.utils.panel_flow import flow_valid
         flow=flow_valid(context,"mem_awaiting",update.effective_chat.id)
-        if flow and flow.get("kind")=="christmas_photo" and await member_callbacks.handle_member_interactive_input(update,context):
+        if flow and flow.get("kind") in {"christmas_photo","christmas_board_photo"} and await member_callbacks.handle_member_interactive_input(update,context):
             raise ApplicationHandlerStop()
         return
     if await menfess.handle_input(update,context):
@@ -413,7 +416,7 @@ async def build_database_backup_buffer(conn) -> tuple[io.BytesIO, str, int]:
         "filter_logs", "events", "attendance", "characters", "faceclaims",
         "rp_scenes", "announcements", "notifications", "bot_settings",
         "moderation_operations","rp_scene_participants","member_feedback","menfess_posts",
-        "verification_sessions",
+        "verification_sessions","christmas_board",
     ]
     snapshot: dict[str, list[dict]] = {}
     # Consistent read-only snapshot. Raw RP transcripts and live gate nonce
@@ -424,6 +427,8 @@ async def build_database_backup_buffer(conn) -> tuple[io.BytesIO, str, int]:
                 query = "SELECT id,chat_id,title,started_by,status,started_at,ended_at FROM rp_scenes ORDER BY 1 ASC"
             elif tbl == "verification_sessions":
                 query = "SELECT chat_id,telegram_id,created_at,completed_at FROM verification_sessions ORDER BY 1,2"
+            elif tbl == "christmas_board":
+                query = "SELECT event_year,user_id,kind,shape,created_at,updated_at FROM christmas_board ORDER BY 1,2"
             else:
                 query = f"SELECT * FROM {tbl} ORDER BY 1 ASC"
             rows = await conn.fetch(query)
@@ -471,7 +476,7 @@ async def job_weekly_maintenance_and_backup(context: ContextTypes.DEFAULT_TYPE) 
                 f"<b>{settings.circle_name} • WEEKLY AUTO-BACKUP (PM)</b>\n\n"
                 f"• Timestamp: <code>{ts_label} ({settings.timezone})</code>\n"
                 f"• Cakupan: <b>{table_count} Tabel Database</b>\n"
-                "• Snapshot JSON, bukan backup restore penuh. Transcript RP dan token gate dikecualikan; gunakan pg_dump untuk restore."
+                "• Snapshot JSON, bukan backup restore penuh. Transcript RP, token gate, foto/pesan mading dikecualikan; gunakan pg_dump untuk restore."
             )
             try:
                 await context.bot.send_document(
@@ -566,6 +571,8 @@ async def on_startup(application) -> None:
 
     if application.job_queue is not None:
         application.job_queue.run_repeating(reconcile_restrictions,interval=300,first=20,name="restriction_reconcile")
+        if christmas.seasonal():
+            application.job_queue.run_repeating(christmas.scheduled_greeting,interval=30,first=5,name="christmas_greeting_2026")
         application.job_queue.run_repeating(
             job_event_reminder_30m,
             interval=60,
@@ -704,6 +711,9 @@ def main() -> None:
     # 08 & 09. INLINE BUTTON CALLBACKS
     app.add_handler(CommandHandler("dashboard", dashboard.dashboard_cmd))
     app.add_handler(CommandHandler("christmas", christmas.cmd))
+    app.add_handler(CommandHandler(["mading","christmasboard"], christmas_board.cmd))
+    app.add_handler(CommandHandler("rapikanid",member_codes.rapikanid_cmd))
+    app.add_handler(CallbackQueryHandler(member_codes.rapikanid_callback,pattern=r"^compactid:"))
     app.add_handler(CallbackQueryHandler(member_callbacks.member_callback, pattern=r"^mem:"))
     app.add_handler(CallbackQueryHandler(dashboard.dashboard_callback, pattern=r"^dash:"))
     app.add_handler(CallbackQueryHandler(menfess.callback,pattern=r"^mf:"))

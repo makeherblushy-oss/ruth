@@ -2,13 +2,13 @@
 import asyncio
 import io
 import logging
-from datetime import date, datetime
+from datetime import date, datetime, time
 from pathlib import Path
 from time import monotonic
 from zoneinfo import ZoneInfo
 
 from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageOps, UnidentifiedImageError
-from telegram import InputFile
+from telegram import InputFile, InlineKeyboardButton, InlineKeyboardMarkup
 
 from bot import database as db
 from bot.config import settings
@@ -48,9 +48,13 @@ def available():
 
 def menu():
     title = "RUTHLESS · CHRISTMAS" if seasonal() else "RUTHLESS · CHRISTMAS ARCHIVE"
-    return (f"<b>{title}</b>\n24–25 Desember 2026\n\nLet's join Christmas. Buat frame foto profil Natalmu. Pilih PP Telegram atau unggah foto sendiri.",
-            keyboard([[("Pakai PP Telegram", "mem:christmas:telegram:frame"), ("Kirim foto", "mem:christmas:upload_full:frame")],
-                      [("Christmas Pack lainnya", "mem:christmas:pack")]], "mem:home"))
+    rows=[[("Pakai PP Telegram", "mem:christmas:telegram:frame"), ("Kirim foto", "mem:christmas:upload_full:frame")],
+          [("Christmas Pack lainnya", "mem:christmas:pack")],
+          [("Christmas Mading", "mem:board")]]
+    if seasonal() and settings.main_channel_id and settings.menfess_channel_id:
+        rows.append([("🎄 Christmas Unsent","mf:christmas")])
+    return (f"<b>{title}</b>\n24–25 Desember 2026\n\nA little piece of us.\nBuat frame, tempel polaroid, atau tulis ucapan Natal.",
+            keyboard(rows, "mem:home"))
 
 
 def pack_menu():
@@ -65,7 +69,7 @@ def format_menu(kind):
     return (f"<b>{FORMATS[kind][0]}</b>\nPilih isi area agar foto penuh, atau utuh agar tidak terpotong. Foto sementara tidak mengganti profil.",
             keyboard([[("Foto IC · isi area", f"mem:christmas:ic:{kind}"), ("Foto IC · utuh", f"mem:christmas:ic_full:{kind}")],
                       [("Unggah · isi area", f"mem:christmas:upload:{kind}"), ("Unggah · utuh", f"mem:christmas:upload_full:{kind}")],
-                      [("Unduh overlay PNG", f"mem:christmas:overlay:{kind}")]], "mem:christmas:pack"))
+                      [("Overlay Story · untuk video" if kind=="story" else "Unduh overlay PNG", f"mem:christmas:overlay:{kind}")]], "mem:christmas:pack"))
 
 
 def compose(photo_bytes, overlay_path, mode="fit"):
@@ -231,9 +235,23 @@ async def _staff_active(user_id, context):
         return False
 
 
-def staff_menu():
-    return ("<b>Aset Natal · Staff</b>\nGreeting untuk ucapan resmi; banner untuk pengumuman atau channel. Unduh file ke PM, tidak dipublikasikan otomatis.",
-            keyboard([[("Greeting", "dash:christmas:greeting"), ("Banner", "dash:christmas:banner")]], "dash:agenda"))
+GREETING_KEY="christmas_2026_greeting_state"
+GREETING_TEXT=("<b>RUTHLESS / CHRISTMAS ’26</b>\n"
+               "<i>Our first December together.</i>\n\n"
+               "Merry Christmas buat yang merayakan. Buat yang enggak, enjoy the holiday. "
+               "Terima kasih sudah jadi bagian dari circle ini.\n\n"
+               "Satu foto, beberapa kata. Tinggalkan kenangan Natalmu di Christmas Mading.")
+
+
+async def _greeting_admin(context,uid):
+    from bot.moderation_service import can_manage_mute
+    return await _staff_active(uid,context) and await can_manage_mute(context.bot,uid)
+
+
+def staff_menu() :
+    return ("<b>Aset Natal · Staff</b>\nGreeting dan banner untuk pengumuman. Jadwal resmi bisa diaktifkan operator atau pemilik grup.",
+            keyboard([[("Greeting", "dash:christmas:greeting"), ("Banner", "dash:christmas:banner")],
+                      [("Jadwal greeting", "dash:christmas:schedule")]], "dash:agenda"))
 
 
 async def staff_action(query,context,value):
@@ -242,6 +260,26 @@ async def staff_action(query,context,value):
     if not await _staff_active(query.from_user.id,context):
         return ("Akses khusus staff aktif.",keyboard([],"mem:home"))
     kind=value.rsplit(":",1)[-1]
+    if kind in ("schedule","schedule_on","schedule_off"):
+        if not await _greeting_admin(context,query.from_user.id):
+            return ("Jadwal greeting khusus operator dan pemilik grup.",staff_menu()[1])
+        now=datetime.now(ZoneInfo("Asia/Jakarta"))
+        async with db.POOL.acquire() as conn:
+            state=await conn.fetchval("SELECT value FROM bot_settings WHERE key=$1",GREETING_KEY) or "off"
+            if kind=="schedule_on" and now.date()==START and state in ("off","cancelled"):
+                state=await conn.fetchval("""INSERT INTO bot_settings(key,value) VALUES($1,'scheduled')
+                    ON CONFLICT(key) DO UPDATE SET value='scheduled',updated_at=NOW()
+                    WHERE bot_settings.value IN ('off','cancelled') RETURNING value""",GREETING_KEY) or state
+            elif kind=="schedule_off" and state=="scheduled":
+                state=await conn.fetchval("""UPDATE bot_settings SET value='cancelled',updated_at=NOW()
+                    WHERE key=$1 AND value='scheduled' RETURNING value""",GREETING_KEY) or state
+        labels={"off":"Belum dijadwalkan","scheduled":"Terjadwal","sending":"Sedang diproses","sent":"Terkirim","cancelled":"Dibatalkan","uncertain":"Belum pasti terkirim","failed":"Gagal"}
+        rows=[]
+        if now.date()==START and state in ("off","cancelled"):
+            rows.append([("Aktifkan 25 Des · 00.00 WIB","dash:christmas:schedule_on")])
+        if state=="scheduled":rows.append([("Batalkan","dash:christmas:schedule_off")])
+        return (f"<b>Greeting grup utama</b>\n25 Desember · 00.00 WIB\nStatus: {labels.get(state,'Perlu diperiksa')}\n\n"+GREETING_TEXT+"\n\nGambar: aset Greeting. Tombol: Join Christmas. Hanya satu kali, tanpa DM massal.",
+                keyboard(rows,"dash:christmas"))
     if kind in STATIC:
         try:
             await _send_art(context,query.message.chat_id,query.from_user.id,kind)
@@ -349,3 +387,35 @@ async def handle_upload(update, context, flow):
     text, kb = format_menu(flow["format"])
     await edit_tracked_panel(context, msg, text, kb)
     return True
+
+
+async def scheduled_greeting(context, now=None):
+    """Only send once when an authorized operator has enabled this exact post."""
+    now=now or datetime.now(ZoneInfo("Asia/Jakarta"))
+    now=now.astimezone(ZoneInfo("Asia/Jakarta"))
+    if now.date()!=END or not time(0,0)<=now.time()<time(0,10):
+        return
+    if db.POOL is None:
+        return
+    async with db.POOL.acquire() as conn:
+        claim=await conn.fetchval("""UPDATE bot_settings SET value='sending',updated_at=NOW()
+            WHERE key=$1 AND value='scheduled' RETURNING value""",GREETING_KEY)
+    if not claim:
+        return
+    result="uncertain"
+    try:
+        me=await context.bot.get_me()
+        if not me.username:
+            raise ValueError("Missing bot username")
+        payload=await asyncio.to_thread((ASSETS/"greeting.jpg").read_bytes)
+        markup=InlineKeyboardMarkup([[InlineKeyboardButton("Join Christmas",url=f"https://t.me/{me.username}?start=christmas")]])
+        await context.bot.send_photo(settings.main_group_id,InputFile(payload,filename="RUTHLESS_Christmas_Greeting.jpg"),
+            caption=GREETING_TEXT,parse_mode="HTML",reply_markup=markup)
+        result="sent"
+    except Exception as exc:
+        from telegram.error import BadRequest,Forbidden
+        if isinstance(exc,(BadRequest,Forbidden,ValueError,FileNotFoundError)):
+            result="failed"
+        LOGGER.warning("Christmas greeting delivery: %s",type(exc).__name__)
+    async with db.POOL.acquire() as conn:
+        await conn.execute("UPDATE bot_settings SET value=$2,updated_at=NOW() WHERE key=$1 AND value='sending'",GREETING_KEY,result)

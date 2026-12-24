@@ -132,6 +132,8 @@ async def ensure_registered(user, *, activate=False, telegram_status=None):
                         ON CONFLICT(user_id) DO UPDATE SET status='Active', updated_at=NOW()
                         WHERE memberships.status IN ('Left','Inactive')""", existing["id"])
                 return existing["member_code"], False
+            # Serialize new public-code allocations with the explicit one-time compaction.
+            await conn.execute("SELECT pg_advisory_xact_lock(20261224017)")
             role = "Co-Founder" if user.id == settings.owner_id else ("Founder" if telegram_status=="creator" else "Member")
             role_id = await conn.fetchval("SELECT id FROM roles WHERE name=$1", role)
             # Public IDs must not share the nontransactional users.id sequence.

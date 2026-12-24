@@ -67,3 +67,18 @@ setting or the underlying PostgreSQL sequences.
 - Snapshot JSON konsisten dan tidak membawa nonce verifikasi atau transcript; tetap bukan pengganti pg_dump. Simpan backup dengan aman.
 - Migrasi additive: verification_sessions.restriction_state, verification_sessions.previous_permissions dan moderation_operations.previous_permissions; tidak mereset data/ID/sequence. Membership tanpa row ditandai Inactive sampai lolos pemeriksaan asli.
 - Konfigurasi Railway IaC perlu migrasi terpisah melalui CLI Railway terkait project; railway.toml belum diubah agar deployment lama tidak berubah diam-diam. Uji PostgreSQL dan Telegram produksi masih diperlukan.
+
+## V1.2.3 Christmas Room / Mading
+- Join Christmas: Frame PP, Photocard, Story (overlay transparan untuk video), Christmas Mading, dan Christmas Unsent; Member Pass tidak diubah.
+- Mading menyimpan satu polaroid per member aktif dan pesan 1–120 karakter; mode My Christmas / Together. Foto JPG/PNG/WebP maksimal 3 MB, diolah JPEG hingga 900 px (maksimum 160 KB, tanpa EXIF); tidak mengubah foto profil. Pesan melewati filter teks. Tempel dilakukan setelah preview dan tombol Tempel ke Mading; hanya foto IC yang berhak dibagikan.
+- Lihat Mading menghasilkan HTML terbaru dari data PostgreSQL, self-contained tanpa akses jaringan, API/domain baru atau server tambahan. Present Mode untuk merekam recap. Download adalah snapshot dan tidak berubah otomatis. Edit selama 24–25 Des WIB; hapus sendiri tetap tersedia melalui /mading setelah event, termasuk saat tidak aktif. Salinan lama tidak bisa ditarik kembali.
+- Staff: Agenda & Info → Moderasi Mading. Hapus setelah konfirmasi. Maks 100 polaroid, tidak ada pemutaran musik atau upload video ke mading.
+- Christmas Unsent: ucapan anonim dengan tema musiman dan verifikasi yang sama. Tombol Natal hanya aktif 24–25 Des WIB; draft lama tidak ditimpa. Tautan lama kembali ke Unsent biasa setelah event.
+- Greeting opsional: operator/owner → Agenda & Info → Aset Natal → Jadwal greeting → Aktifkan 25 Des 00.00 WIB. Tidak ada pengiriman grup otomatis tanpa tombol aktivasi. Kirim sekali (toleransi 10 menit), no retry setelah delivery ambigu, tidak DM massal.
+- /rapikanid (operator, PM) menampilkan preview perubahan kode publik, lalu konfirmasi satu kali. ID SQL, Telegram UID, role, membership tetap; kode lama bukan alias. Audit mapping old/new tersimpan. Buat snapshot pg_dump terbaru terlebih dahulu.
+- Offline tests only; shared HTML preview can be opened offline, production Telegram/PostgreSQL not yet verified.
+
+## V1.2.4 Night Mading
+- Original room composition restored in evening color grade with subtle moving snow behind the board; reduced-motion preference respected.
+- Continuous ropes and responsive grouping 4/3/2; polaroids use full original aspect or user's square, portrait 3:4, landscape 4:3 paper format. All formats preserve the entire photo.
+- Optional shape is stored on the same one-photo-per-member record. Additive shape column defaults auto for existing board entries. No changes to Member Pass or prior posts.

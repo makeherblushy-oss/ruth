@@ -41,7 +41,7 @@ async def fetch_telegram_avatar_bytes(context: ContextTypes.DEFAULT_TYPE, telegr
 
 
 from bot.utils.panel_flow import keyboard,valid_panel,begin,flow_valid,call_handler
-from bot.handlers import christmas
+from bot.handlers import christmas, christmas_board
 
 def unsent_enabled():
     return bool(settings.main_channel_id and settings.menfess_channel_id)
@@ -166,7 +166,7 @@ async def member_callback(update,context):
     # Confirm is a recovery action only for a complaint; other writes require
     # a new live check immediately before executing the confirmed operation.
     pending=context.user_data.get("mem_awaiting",{})
-    safe=(action in recovery or action.startswith("mem:feedback:")) and (action!="mem:confirm" or pending.get("kind")=="complaint")
+    safe=(action in recovery or action.startswith("mem:feedback:") or action in {"mem:board:delete","mem:board:delete_confirm"}) and (action!="mem:confirm" or pending.get("kind")=="complaint")
     actual=None
     if not safe or action=="mem:home":
         rec,reason,actual=await refresh_member_access(context.bot,q.from_user,rec)
@@ -184,6 +184,12 @@ async def member_callback(update,context):
     text="Menu tidak tersedia.";kb=back()
     if action=="mem:home":
         text=home_text(rec);kb=member_home_keyboard(rec)
+    elif action=="mem:board" or action.startswith("mem:board:"):
+        text,kb=await christmas_board.action(q,context,action,flow)
+        panel=await smart_render(q,context,text,kb)
+        if panel and context.user_data.get("mem_awaiting",{}).get("kind") in christmas_board.BOARD_KINDS:
+            context.user_data["mem_awaiting"]["panel"]=panel.message_id
+        return
     elif action=="mem:christmas" or action.startswith("mem:christmas:"):
         text,kb=await christmas.action(q,context,action)
         panel=await smart_render(q,context,text,kb)
@@ -339,6 +345,8 @@ async def handle_member_interactive_input(update,context):
         context.user_data.pop("mem_awaiting",None);return False
     if kind=="christmas_photo":
         return await christmas.handle_upload(update,context,flow)
+    if kind in christmas_board.BOARD_KINDS:
+        return await christmas_board.handle_input(update,context,flow)
     if kind not in ("complaint","help_find"):
         rec,reason,_=await refresh_member_access(context.bot,update.effective_user,rec)
         if reason:

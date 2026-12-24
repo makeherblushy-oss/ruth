@@ -412,10 +412,15 @@ async def dashboard_callback(update,context):
         if lev<=3:rows.append([("Broadcast","dash:form:broadcast")])
         from bot.handlers import christmas
         if christmas.seasonal():rows.append([("Aset Natal","dash:christmas")])
+        if christmas.available() and lev<=4:rows.append([("Moderasi Mading","dash:board")])
         kb=keyboard(rows,"dash:home")
     elif action=="dash:christmas" or action.startswith("dash:christmas:"):
         from bot.handlers import christmas
         text,kb=await christmas.staff_action(q,context,action)
+    elif action=="dash:board" or action.startswith("dash:board:"):
+        from bot.handlers import christmas_board
+        actual=await get_native_role(context.bot,actor.id)
+        text,kb=await christmas_board.staff_action(q,context,action,rec,actual)
     elif action=="dash:events":
         async with db.POOL.acquire() as conn:
             rows=await conn.fetch("SELECT id,title,event_time,status FROM events WHERE event_time>=NOW() - interval '2 hours' ORDER BY event_time LIMIT 8")
