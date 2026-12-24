@@ -147,7 +147,8 @@ async def _list_members(conn, offset=0, search="", restricted=False, role="", *,
     # User-entered % and _ are literal, not SQL wildcard controls.
     pattern = "%" + search.lstrip("@").replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
     where="""FROM users u LEFT JOIN memberships m ON u.id=m.user_id LEFT JOIN roles r ON r.id=u.role_id
-        WHERE (u.member_code ILIKE $1 OR u.display_name ILIKE $1 OR COALESCE(u.username,'') ILIKE $1)
+        WHERE (u.member_code ILIKE $1 OR u.display_name ILIKE $1 OR COALESCE(u.username,'') ILIKE $1
+            OR u.telegram_id::text = substring($1 from '^%([0-9]{1,18})%$'))
         AND ($2::text='all'
             OR ($2='active' AND m.status='Active')
             OR ($2='sanctions' AND m.status IN ('Restricted','Banned'))
@@ -215,8 +216,8 @@ async def _person_panel(context,uid,actor,rec,more=False):
         f"Role bot: {html.escape(role_name)}\nCircle: {html.escape(person['status'])}\nTelegram: {html.escape(status)}\n"
         f"Hak native: {'Cocok' if sync_ok else 'Belum cocok'} · {html.escape(sync_note)}")
     allowed=await can_manage_mute(context.bot,actor.id)
-    role_options,_=await role_assignment_options(context,actor,rec,person) if level_of(actor,rec)<=3 else ([], "")
-    all_rows=_actions(person,actor,rec,allowed,role_options)
+    role_options,role_note=await role_assignment_options(context,actor,rec,person) if level_of(actor,rec)<=3 else ([], "")
+    all_rows=_actions(person,actor,rec,allowed,())
     if more:return text,keyboard(all_rows,f"dash:person:{uid}")
     primary=[]
     if can_target(actor,rec,person):
@@ -225,12 +226,14 @@ async def _person_panel(context,uid,actor,rec,more=False):
         elif allowed and (status=="member" or (status=="restricted" and getattr(native,"can_send_messages",False))):
             primary.append([("Mute",f"dash:act:mute:{uid}")])
         primary.append([("Warn",f"dash:act:warn:{uid}")])
+    if level_of(actor,rec)<=3 and person["telegram_id"]!=actor.id and not is_owner(person["telegram_id"]):
+        primary.append([("Ubah role" if role_options else "Periksa role",f"dash:roles:{uid}")])
     if all_rows:primary.append([("Lainnya",f"dash:person_more:{uid}")])
     return text,keyboard(primary,_list_back(context))
 
 FORM_CAPS={"search":64,"import":1500,"addword":128,"delword":128,"importwords":2000,"event":600,
     "announce":1000,"broadcast":1000,"welcome":1000,"bye":1000,"rules":2000,"config":120,"reason":500}
-FORM_LABELS={"search":"Nama, @username atau Member ID","import":"Paste Telegram ID anggota, dipisah spasi, baris atau koma (maks 50).",
+FORM_LABELS={"search":"Nama, @username, Member ID atau Telegram ID","import":"Paste Telegram ID anggota, dipisah spasi, baris atau koma (maks 50).",
     "addword":"Kata terlarang lalu level 1–4","delword":"Kata yang akan dihapus","importwords":"Daftar kata, pisahkan koma",
     "event":"Tanggal/waktu WIB (YYYY-MM-DD HH:MM) | Judul | Deskripsi","announce":"Judul | Isi pengumuman",
     "broadcast":"Isi pesan massal (hanya anggota aktif)","welcome":"Teks welcome","bye":"Teks bye","rules":"Isi peraturan",
