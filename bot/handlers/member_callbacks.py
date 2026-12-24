@@ -95,19 +95,25 @@ READ_ACTIONS={
 }
 
 async def _directory(conn,offset=0,search="",scope="all"):
-    pattern="%"+search.lstrip("@")+"%"
-    rows=await conn.fetch("""SELECT u.id,u.member_code,u.display_name,u.username,r.name AS role_name
-        FROM users u JOIN roles r ON u.role_id=r.id JOIN memberships m ON m.user_id=u.id
-        WHERE m.status='Active' AND (u.display_name ILIKE $1 OR u.member_code ILIKE $1 OR COALESCE(u.username,'') ILIKE $1)
-        ORDER BY u.id LIMIT 7 OFFSET $2""",pattern,offset)
-    buttons=[[(f"{r['member_code']} · {r['display_name'][:32]}",f"mem:member:{r['id']}:{scope}:{offset}")] for r in rows[:6]]
+    offset=max(0,offset)
+    pattern="%"+search.lstrip("@").replace("\\","\\\\").replace("%","\\%").replace("_","\\_")+"%"
+    where="""FROM users u JOIN roles r ON u.role_id=r.id JOIN memberships m ON m.user_id=u.id
+        WHERE m.status='Active' AND (u.display_name ILIKE $1 OR u.member_code ILIKE $1 OR COALESCE(u.username,'') ILIKE $1)"""
+    query="SELECT u.id,u.member_code,u.display_name,u.username,r.name AS role_name "+where+" ORDER BY u.id LIMIT 7 OFFSET $2"
+    rows=await conn.fetch(query,pattern,offset)
+    if not rows and offset:
+        total=await conn.fetchval("SELECT COUNT(*) "+where,pattern)
+        offset=max(0,((int(total or 0)-1)//6)*6)
+        rows=await conn.fetch(query,pattern,offset)
+    buttons=[[(f"{i:02d} · {r['display_name'][:32]}",f"mem:member:{r['id']}:{scope}:{offset}")]
+             for i,r in enumerate(rows[:6],offset+1)]
     nav=[]
     if offset:nav.append(("Sebelumnya",f"mem:list:{scope}:{max(0,offset-6)}"))
     if len(rows)>6:nav.append(("Berikutnya",f"mem:list:{scope}:{offset+6}"))
     if nav:buttons.append(nav)
     buttons.append([("Cari anggota","mem:form:find")])
     if scope=="search":buttons.append([("Semua anggota","mem:list:0")])
-    text="<b>Anggota</b>\n"+(f"Hasil: {html.escape(search)}\n" if scope=="search" else "")+("Pilih anggota." if rows else "Tidak ada hasil.")
+    text="<b>Anggota aktif</b>\n"+(f"Hasil: {html.escape(search)}\n" if scope=="search" else "")+("Nomor urut daftar, bukan Member ID." if rows else "Tidak ada hasil.")
     return text,back("mem:circle",buttons)
 
 

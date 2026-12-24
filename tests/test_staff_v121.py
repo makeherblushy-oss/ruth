@@ -100,10 +100,10 @@ class StaffV121Tests(unittest.IsolatedAsyncioTestCase):
         conn=S(fetch=AsyncMock(return_value=[{"id":2,"member_code":"RTH-0022","display_name":"Name","status":"Restricted"}]))
         ctx=S(user_data={"staff_list_scope":{"restricted":True,"search":"foo_","offset":6,"role":"Member"}})
         _,kb=await dashboard._render_staff_list(conn,ctx)
-        self.assertEqual(conn.fetch.await_args.args[1:],("%foo\\_%",True,6,"Member"))
+        self.assertEqual(conn.fetch.await_args.args[1:],("%foo\\_%","sanctions",6,"Member"))
         self.assertIn("dash:page:0",str(kb))
         dashboard._staff_scope(ctx)["offset"]=0
         await dashboard._render_staff_list(conn,ctx)
-        self.assertEqual(conn.fetch.await_args.args[1:],("%foo\\_%",True,0,"Member"))
+        self.assertEqual(conn.fetch.await_args.args[1:],("%foo\\_%","sanctions",0,"Member"))
 
 if __name__=="__main__":unittest.main()

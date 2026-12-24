@@ -199,24 +199,27 @@ async def member_list_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         return
 
     async with db.POOL.acquire() as conn:
-        total = await conn.fetchval("SELECT COUNT(*) FROM users")
+        total = await conn.fetchval("SELECT COUNT(*) FROM memberships WHERE status='Active'")
         rows = await conn.fetch(
             """
             SELECT u.member_code, u.display_name, r.name AS role_name
             FROM users u
             JOIN roles r ON u.role_id = r.id
+            JOIN memberships m ON m.user_id=u.id
+            WHERE m.status='Active'
             ORDER BY u.id ASC
             LIMIT 25
             """
         )
 
     lines = [
-        f"• <code>{r['member_code']}</code> <b>{html.escape(r['display_name'])}</b> ({html.escape(r['role_name'])})"
-        for r in rows
+        f"{i:02d} · <b>{html.escape(r['display_name'])}</b> · <code>{html.escape(r['member_code'] or '—')}</code> ({html.escape(r['role_name'])})"
+        for i,r in enumerate(rows,1)
     ] or ["• Belum ada anggota terdaftar."]
 
     await update.message.reply_text(
-        f"<b>{settings.circle_name} • DAFTAR ANGGOTA ({total})</b>\n\n" + "\n".join(lines),
+        f"<b>{settings.circle_name} • ANGGOTA AKTIF ({total})</b>\n\n" + "\n".join(lines)
+        + ("\n\nLanjutkan di Member Hub → Anggota." if total>25 else ""),
         parse_mode="HTML",
     )
 

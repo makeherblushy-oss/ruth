@@ -120,42 +120,70 @@ async def dashboard_cmd(update,context):
     sent=await update.message.reply_text(text,reply_markup=kb,parse_mode="HTML")
     context.user_data["ui_panel_msg_id"]=sent.message_id;context.user_data["ui_panel_chat_id"]=sent.chat_id
 
+STAFF_VIEWS={"0":"active","1":"sanctions","2":"history","3":"all"}
+STAFF_VIEW_TITLES={"active":"Anggota aktif","sanctions":"Sanksi aktif / tercatat",
+                   "history":"Riwayat / nonaktif","all":"Semua data anggota"}
+STATUS_LABELS={"Active":"Aktif","Restricted":"Dibatasi","Banned":"Diban","Left":"Keluar","Inactive":"Nonaktif"}
+
+
 def _staff_scope(context, restricted=False):
     if "staff_list_scope" not in context.user_data:
-        context.user_data["staff_list_scope"] = {"restricted": restricted, "search": "", "offset": 0, "role": ""}
-    return context.user_data["staff_list_scope"]
+        context.user_data["staff_list_scope"]={"view":"sanctions" if restricted else "active","search":"","offset":0,"role":""}
+    scope=context.user_data["staff_list_scope"]
+    # Existing in-memory staff panels from the previous version still work.
+    if scope.get("view") not in STAFF_VIEW_TITLES:
+        scope["view"]="sanctions" if scope.get("restricted",False) else "active"
+    return scope
 
 
 def _list_back(context):
-    scope = _staff_scope(context)
-    return f"dash:page:{scope['offset']}"
+    return f"dash:page:{_staff_scope(context)['offset']}"
 
 
-async def _list_members(conn, offset=0, search="", restricted=False, role=""):
+async def _list_members(conn, offset=0, search="", restricted=False, role="", *, view=None, scope_state=None):
+    view=view or ("sanctions" if restricted else "active")
+    if view not in STAFF_VIEW_TITLES:view="active"
+    offset=max(0,offset)
     # User-entered % and _ are literal, not SQL wildcard controls.
     pattern = "%" + search.lstrip("@").replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
-    rows=await conn.fetch("""SELECT u.id,u.member_code,u.display_name,COALESCE(m.status,'Inactive') AS status
-        FROM users u LEFT JOIN memberships m ON u.id=m.user_id LEFT JOIN roles r ON r.id=u.role_id
+    where="""FROM users u LEFT JOIN memberships m ON u.id=m.user_id LEFT JOIN roles r ON r.id=u.role_id
         WHERE (u.member_code ILIKE $1 OR u.display_name ILIKE $1 OR COALESCE(u.username,'') ILIKE $1)
-        AND ($2::boolean=false OR m.status IN ('Restricted','Banned'))
-        AND ($4::text='' OR r.name=$4)
-        ORDER BY u.id LIMIT 7 OFFSET $3""",pattern,restricted,offset,role)
-    btn=[[((r["member_code"] or "?")+" · "+r["display_name"][:24],f"dash:person:{r['id']}")] for r in rows[:6]]
+        AND ($2::text='all'
+            OR ($2='active' AND m.status='Active')
+            OR ($2='sanctions' AND m.status IN ('Restricted','Banned'))
+            OR ($2='history' AND COALESCE(m.status,'Inactive')<>'Active'))
+        AND ($4::text='' OR r.name=$4)"""
+    query="SELECT u.id,u.member_code,u.display_name,COALESCE(m.status,'Inactive') AS status "+where+" ORDER BY u.id LIMIT 7 OFFSET $3"
+    rows=await conn.fetch(query,pattern,view,offset,role)
+    if not rows and offset:
+        # Roster can shrink while the staff member is on the final page.
+        total=await conn.fetchval("SELECT COUNT(*) "+where.replace("$4","$3"),pattern,view,role)
+        offset=max(0,((int(total or 0)-1)//6)*6)
+        rows=await conn.fetch(query,pattern,view,offset,role)
+    if scope_state is not None:scope_state["offset"]=offset
+    btn=[]
+    for i,r in enumerate(rows[:6],offset+1):
+        label=f"{i:02d} · {r['display_name'][:24]}"
+        if view!="active":label+=f" · {STATUS_LABELS.get(r['status'],r['status'])}"
+        btn.append([(label,f"dash:person:{r['id']}")])
     pages=[]
     if offset:pages.append(("Sebelumnya",f"dash:page:{max(0,offset-6)}"))
     if len(rows)>6:pages.append(("Berikutnya",f"dash:page:{offset+6}"))
     if pages:btn.append(pages)
     btn.append([("Cari anggota","dash:form:search"),("Role","dash:rolefilter")])
-    if search or role:
-        btn.append([("Reset filter","dash:resetfilter")])
-    title="Sanksi aktif / tercatat" if restricted else "Anggota"
-    summary = (f"\nCari: {html.escape(search)}" if search else "") + (f"\nRole: {html.escape(role)}" if role else "")
-    return f"<b>{title}</b>{summary}\n" + ("Pilih anggota." if rows else "Tidak ada hasil."), keyboard(btn,"dash:moderation" if restricted else "dash:members")
+    if view!="sanctions":
+        modes=[("Aktif","active"),("Riwayat","history"),("Semua","all")]
+        btn.append([(("✓ " if view==key else "")+label,f"dash:view:{key}") for label,key in modes])
+    if search or role:btn.append([("Reset filter","dash:resetfilter")])
+    summary=(f"\nCari: {html.escape(search)}" if search else "")+(f"\nRole: {html.escape(role)}" if role else "")
+    desc="Nomor urut daftar, bukan Member ID." if rows else "Tidak ada hasil."
+    return f"<b>{STAFF_VIEW_TITLES[view]}</b>{summary}\n{desc}",keyboard(btn,"dash:moderation" if view=="sanctions" else "dash:members")
 
 
 async def _render_staff_list(conn, context):
-    scope = _staff_scope(context)
-    return await _list_members(conn,scope["offset"],scope["search"],scope["restricted"],scope["role"])
+    scope=_staff_scope(context)
+    return await _list_members(conn,scope["offset"],scope["search"],role=scope["role"],
+                               view=scope["view"],scope_state=scope)
 
 async def _person(conn,uid):
     row=await conn.fetchrow("""SELECT u.id,u.telegram_id,u.member_code,u.display_name,COALESCE(m.status,'Inactive') AS status,r.name AS role_name,r.hierarchy_level
@@ -250,14 +278,20 @@ async def dashboard_callback(update,context):
             [("Cari anggota","dash:search:1"),("Filter","dash:filter")],[("Saran & keluhan","dash:feedback")]],"dash:home")
     elif action=="dash:members":
         text="<b>Anggota</b>\nData anggota dan akses circle.\nMember lama bisa didata di sini."
-        rows=[[("Daftar anggota","dash:list:0:0"),("Cari","dash:search:0")]]
+        rows=[[("Anggota aktif","dash:list:0:0"),("Cari","dash:search:0")],
+              [("Riwayat","dash:list:2:0"),("Semua data","dash:list:3:0")]]
         if lev<=4:rows.append([("Pendataan grup","dash:attendance_campaign")])
         if is_owner(actor.id):rows.append([("Import ID Telegram","dash:form:import")])
         kb=keyboard(rows,"dash:home")
     elif action.startswith("dash:list:"):
-        try: _,_,r,p=action.split(":");offset=max(0,int(p));restricted=bool(int(r))
-        except ValueError: offset=0;restricted=False
-        context.user_data["staff_list_scope"] = {"restricted":restricted,"search":"","offset":offset,"role":""}
+        try: _,_,r,p=action.split(":");offset=max(0,int(p));view=STAFF_VIEWS.get(r,"active")
+        except ValueError:offset=0;view="active"
+        context.user_data["staff_list_scope"]={"view":view,"search":"","offset":offset,"role":""}
+        async with db.POOL.acquire() as conn:text,kb=await _render_staff_list(conn,context)
+    elif action.startswith("dash:view:"):
+        view=action.split(":")[-1]
+        if view not in STAFF_VIEW_TITLES or view=="sanctions":return
+        _staff_scope(context).update(view=view,offset=0)
         async with db.POOL.acquire() as conn:text,kb=await _render_staff_list(conn,context)
     elif action.startswith("dash:page:"):
         try:offset=max(0,int(action.split(":")[-1]))
@@ -277,7 +311,7 @@ async def dashboard_callback(update,context):
         async with db.POOL.acquire() as conn:text,kb=await _render_staff_list(conn,context)
     elif action.startswith("dash:search:") or action=="dash:form:search":
         if action.startswith("dash:search:"):
-            context.user_data["staff_list_scope"] = {"restricted":action.endswith(":1"),"search":"","offset":0,"role":""}
+            context.user_data["staff_list_scope"]={"view":STAFF_VIEWS.get(action.split(":")[-1],"active"),"search":"","offset":0,"role":""}
         begin(context,"admin_awaiting","search",q)
         text=f"<b>{FORM_LABELS['search']}</b>\nKetik di PM. Berlaku 5 menit."
         kb=keyboard([[( "Batal", _list_back(context))]])
@@ -493,13 +527,13 @@ async def dashboard_callback(update,context):
             if kind=="role":
                 options,note=await utility.role_assignment_options(context,actor,rec,target)
                 if value in options:
-                    text=await call_handler(utility.setrole_cmd,update,context,[target["member_code"],value])
+                    text=await call_handler(utility.setrole_cmd,update,context,[str(target["telegram_id"]),value])
                 else:text="Perubahan role ditolak."
             else:
                 act=flow["act"]
                 if can_target(actor,rec,target,min_level=4 if act in ("ban","kick","unban") else 5):
                     handler=getattr(moderation,act+"_cmd")
-                    text=await call_handler(handler,update,context,[target["member_code"],*value.split()])
+                    text=await call_handler(handler,update,context,[str(target["telegram_id"]),*value.split()])
                 else:text="Akses target ditolak."
             kb=keyboard([[("Moderasi","dash:moderation")]],"dash:person:"+str(flow["uid"]))
         elif kind=="toggle" and lev<=4:
