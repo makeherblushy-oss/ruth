@@ -33,6 +33,8 @@ class Conn:
     async def execute(self,q,*args):self.queries.append((q,args))
     async def fetchval(self,q,*args):
         self.queries.append((q,args))
+        if "member_code_highwater" in q:return "6"
+        if "MAX(substring" in q:return 6
         if "RETURNING id" in q:return 7
         if "FROM roles" in q:return 6
         if "FROM moderation_operations o" in q:return None
@@ -160,8 +162,9 @@ class RuthTest(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(flow_valid(ctx,"mem_awaiting",3))
 
     async def test_home_compact_role(self):
-        ordinary=member_home_keyboard({"hierarchy_level":6,"status":"Active"})
-        staff=member_home_keyboard({"hierarchy_level":2,"status":"Active"})
+        with patch("bot.handlers.christmas.seasonal",return_value=False):
+            ordinary=member_home_keyboard({"hierarchy_level":6,"status":"Active"})
+            staff=member_home_keyboard({"hierarchy_level":2,"status":"Active"})
         self.assertEqual(len(ordinary.inline_keyboard),2)
         self.assertEqual(len(staff.inline_keyboard),3)
         self.assertTrue(all(len(row)<=2 for row in build_dashboard_home_keyboard().inline_keyboard))

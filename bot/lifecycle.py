@@ -59,23 +59,34 @@ async def ensure_registered(user, *, activate=False, telegram_status=None):
                 return existing["member_code"], False
             role = "Co-Founder" if user.id == settings.owner_id else ("Founder" if telegram_status=="creator" else "Member")
             role_id = await conn.fetchval("SELECT id FROM roles WHERE name=$1", role)
-            # Legacy production databases may enforce NOT NULL on member_code.
-            # Allocate the sequence value, derive the public ID and insert BOTH
-            # within the same statement; never insert a temporary null Member ID.
-            # Sequence gaps after rolled-back registrations are intentional.
+            # Public IDs must not share the nontransactional users.id sequence.
+            # Seed a persisted high-water mark once from historical issued codes
+            # and the legacy sequence. Never backfill holes or recycle a code.
+            # The counter row serializes distinct-user registrations; the existing
+            # per-Telegram-ID lock keeps duplicate registrations idempotent.
+            await conn.execute("""INSERT INTO bot_settings(key,value)
+                SELECT 'member_code_highwater',GREATEST(
+                    COALESCE(MAX(substring(member_code FROM '-([0-9]+)$')::numeric),0),
+                    COALESCE(pg_sequence_last_value(pg_get_serial_sequence('users','id')::regclass),0)
+                )::text FROM users ON CONFLICT(key) DO NOTHING""")
+            last_code = await conn.fetchval("""SELECT value FROM bot_settings
+                WHERE key='member_code_highwater' FOR UPDATE""")
+            # Defend against historical/manual imports and a short overlap with
+            # the previous deployment. The unique constraint remains authoritative.
+            highest = await conn.fetchval("""SELECT COALESCE(
+                MAX(substring(member_code FROM '-([0-9]+)$')::numeric),0) FROM users""")
+            candidate = max(int(last_code), int(highest))
             for _ in range(50):
-                uid = await conn.fetchval("""WITH allocated AS (
-                    SELECT nextval(pg_get_serial_sequence('users','id')) AS id
-                )
-                INSERT INTO users (id,telegram_id,username,display_name,role_id,member_code)
-                SELECT id,$1,$2,$3,$4,$5::text || '-' || lpad(id::text,GREATEST(4,length(id::text)),'0')
-                FROM allocated
-                ON CONFLICT DO NOTHING RETURNING id""", user.id, user.username,
-                    (user.full_name or user.first_name or "Member")[:64],role_id,settings.member_id_prefix)
+                candidate += 1
+                code = f"{settings.member_id_prefix}-{candidate:04d}"
+                uid = await conn.fetchval("""INSERT INTO users
+                    (telegram_id,username,display_name,role_id,member_code)
+                    VALUES($1,$2,$3,$4,$5)
+                    ON CONFLICT DO NOTHING RETURNING id""",user.id,user.username,
+                    (user.full_name or user.first_name or "Member")[:64],role_id,code)
                 if uid is not None:
                     break
-                # An imported/custom historical member code or stale sequence
-                # may collide. Do not overwrite existing profiles or codes.
+                # A historical or concurrent insert must never be overwritten.
                 existing=await conn.fetchrow("SELECT id, member_code FROM users WHERE telegram_id=$1",user.id)
                 if existing:
                     if activate:
@@ -85,7 +96,9 @@ async def ensure_registered(user, *, activate=False, telegram_status=None):
                     return existing["member_code"],False
             else:
                 raise RuntimeError("Member ID allocation exhausted")
-            code = f"{settings.member_id_prefix}-{uid:04d}"
+            # Both the counter and membership commit with the user or roll back.
+            await conn.execute("""UPDATE bot_settings SET value=$1,updated_at=NOW()
+                WHERE key='member_code_highwater'""", str(candidate))
             await conn.execute("INSERT INTO memberships (user_id,status) VALUES($1,'Active')",uid)
             return code, True
 

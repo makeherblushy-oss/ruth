@@ -33,3 +33,24 @@ Circle RP Telegram · Compact Foundation V1
 - Identitas pengirim tidak dicantumkan atau di-forward pada channel. Operator dan pemilik grup asli dapat menjalankan /menfessaudit MF-0024 di PM untuk kasus laporan. Member dapat mengirim keluhan dengan kode post melalui Bantuan. Metadata kiriman disimpan di PostgreSQL; teks/media tidak disalin ke DB. Penghapusan post menggunakan admin channel Telegram.
 - Startup mengisi deskripsi/About profil bot apabila kosong; deskripsi lama yang sudah terisi tidak diubah.
 - Migrasi aditif: users.ic_photo_file_id + menfess_posts. Backup full PostgreSQL sebelum deploy. Bot dan DB lama tidak perlu diganti.
+
+### Member ID stability
+Public Member IDs are independent of SQL row IDs. New registrations use a
+transactional high-water counter, seeded above legacy sequence values and
+historical Member IDs. Every existing Member ID remains unchanged; gaps in the
+historical numbering are intentional and will not be filled. Existing members
+who re-register or rejoin do not advance the counter. Failed transactions do
+not commit a new public Member ID. Do not reset the `member_code_highwater`
+setting or the underlying PostgreSQL sequences.
+
+## Christmas Pack V1.2
+- 24–25 Desember 2026 (WIB): Member Hub menampilkan tombol **Join Christmas** untuk anggota aktif.
+- Buka PM bot /start → Join Christmas atau /christmas. Setelah event, perintah tetap membuka arsip.
+- Frame PP langsung dari PP Telegram atau foto unggahan (tanpa crop). Photocard, Story, Greeting, Banner dan overlay transparan ada di Christmas Pack lainnya.
+- Hasil dikirim sebagai dokumen PNG; foto sementara tidak mengganti profil. Greeting dan Banner langsung diunduh.
+- Unggahan maksimum 10 MB; sesi input berlaku 5 menit. Tidak ada variabel Railway baru, publikasi otomatis, atau perubahan welcome/goodbye dan verifikasi.
+
+### Sinkronisasi peran
+- /dashboard → Anggota → Daftar anggota → pilih anggota → Lainnya → Ubah role → pilih role → Konfirmasi.
+- Hak Restrict Members native tidak diberikan saat sinkronisasi role staff selain operator atau pemilik asli grup yang dilindungi. Hak ini juga memungkinkan ban/kick langsung di Telegram, jadi tindakan staff lain mengikuti izin bot.
+- Hak admin yang sudah aktif di Telegram tidak otomatis berubah: lakukan sinkronisasi ulang role yang sama. Bot harus memiliki hak Promote Members serta dapat mengedit admin terkait.

@@ -39,12 +39,15 @@ async def fetch_telegram_avatar_bytes(context: ContextTypes.DEFAULT_TYPE, telegr
 
 
 from bot.utils.panel_flow import keyboard,valid_panel,begin,flow_valid,call_handler
+from bot.handlers import christmas
 
 def member_home_keyboard(rec=None):
     rows=[[("Profil","mem:profile"),("Circle","mem:circle")],
           [("Roleplay","mem:rp"),("Bantuan","mem:help")]]
     if settings.main_channel_id and settings.menfess_channel_id:
         rows.append([("Unsent · Menfess","mf:home")])
+    if rec and rec.get("status")=="Active" and christmas.seasonal():
+        rows.append([("Join Christmas","mem:christmas")])
     if rec and (rec.get("hierarchy_level") or 6)<=5 and rec.get("status")=="Active":
         rows.append([("Panel staff","mem:staff_panel")])
     return keyboard(rows)
@@ -122,6 +125,12 @@ async def member_callback(update,context):
     text="Menu tidak tersedia.";kb=back()
     if action=="mem:home":
         text=home_text(rec);kb=member_home_keyboard(rec)
+    elif action=="mem:christmas" or action.startswith("mem:christmas:"):
+        text,kb=await christmas.action(q,context,action)
+        panel=await smart_render(q,context,text,kb)
+        if panel and context.user_data.get("mem_awaiting",{}).get("kind")=="christmas_photo":
+            context.user_data["mem_awaiting"]["panel"]=panel.message_id
+        return
     elif action=="mem:staff_panel":
         if (rec.get("hierarchy_level") or 6)>5 or rec["status"]!="Active":
             text="Akses staff tidak tersedia."
@@ -251,6 +260,8 @@ async def handle_member_interactive_input(update,context):
     kind=flow["kind"]
     if not rec or (rec["status"]!="Active" and kind!="complaint"):
         context.user_data.pop("mem_awaiting",None);return False
+    if kind=="christmas_photo":
+        return await christmas.handle_upload(update,context,flow)
     if kind=="ic_photo":
         msg=update.message
         if not msg.photo or msg.media_group_id or (msg.photo[-1].file_size or 0)>10*1024*1024:

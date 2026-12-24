@@ -10,6 +10,8 @@ async def sync_telegram_group_admin(
 ) -> tuple[bool, str]:
     """
     Menyelaraskan jabatan bot ke hak Admin bawaan grup Telegram (MAIN_GROUP_ID).
+    Hak Restrict Members dibatasi ke operator bot dan pemilik grup asli.
+    Staff menggunakan aksi moderasi via bot, sesuai hierarki internal.
     """
     if is_owner(target_tg_id):
         return True, "Pemilik grup/bot tetap memegang hak tertinggi."
@@ -49,7 +51,7 @@ async def sync_telegram_group_admin(
                 can_manage_chat=True,
                 can_delete_messages=True,
                 can_manage_video_chats=True,
-                can_restrict_members=True,
+                can_restrict_members=False,
                 can_promote_members=True,
                 can_change_info=True,
                 can_invite_users=True,
@@ -62,7 +64,7 @@ async def sync_telegram_group_admin(
                 can_manage_chat=True,
                 can_delete_messages=True,
                 can_manage_video_chats=True,
-                can_restrict_members=True,
+                can_restrict_members=False,
                 can_promote_members=False,
                 can_change_info=False,
                 can_invite_users=True,
@@ -75,7 +77,7 @@ async def sync_telegram_group_admin(
                 can_manage_chat=True,
                 can_delete_messages=True,
                 can_manage_video_chats=False,
-                can_restrict_members=True,
+                can_restrict_members=False,
                 can_promote_members=False,
                 can_change_info=False,
                 can_invite_users=False,

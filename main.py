@@ -22,6 +22,7 @@ from telegram.ext import (
 from bot import database as db
 from bot.config import settings
 from bot.handlers import (
+    christmas,
     circle,
     dashboard,
     filter_system,
@@ -472,6 +473,7 @@ def main() -> None:
     )
 
     app.add_handler(TypeHandler(Update, enforce_allowed_groups), group=-1)
+    app.add_handler(MessageHandler(filters.ChatType.PRIVATE & filters.COMMAND, christmas.cancel_upload_on_command), group=-2)
 
     # 01. MEMBER MANAGEMENT
     app.add_handler(CommandHandler("start", member.start_cmd))
@@ -576,6 +578,7 @@ def main() -> None:
 
     # 08 & 09. INLINE BUTTON CALLBACKS
     app.add_handler(CommandHandler("dashboard", dashboard.dashboard_cmd))
+    app.add_handler(CommandHandler("christmas", christmas.cmd))
     app.add_handler(CallbackQueryHandler(member_callbacks.member_callback, pattern=r"^mem:"))
     app.add_handler(CallbackQueryHandler(dashboard.dashboard_callback, pattern=r"^dash:"))
     app.add_handler(CallbackQueryHandler(menfess.callback,pattern=r"^mf:"))
