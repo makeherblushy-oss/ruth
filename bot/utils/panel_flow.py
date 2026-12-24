@@ -36,7 +36,7 @@ async def call_handler(handler,update,context,args=()):
         return None
     msg=SimpleNamespace(text=" ".join(["/menu",*args]),reply_to_message=None,reply_text=reply_text,
         chat_id=original.chat_id,message_id=original.message_id,delete=noop_delete)
-    proxy=SimpleNamespace(message=msg,effective_user=update.effective_user,effective_chat=update.effective_chat)
+    proxy=SimpleNamespace(message=msg,effective_user=update.effective_user,effective_chat=update.effective_chat,get_bot=lambda:context.bot)
     old=context.args
     context.args=list(args)
     try:

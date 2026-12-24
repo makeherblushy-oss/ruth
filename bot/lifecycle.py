@@ -1,7 +1,8 @@
 """Membership identity and verification. Telegram UID is the stable identity."""
 from bot import database as db
 from bot.config import settings
-from telegram.constants import ChatMemberStatus
+from contextlib import asynccontextmanager
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 
 def present(member):
     return member.status in ("member", "administrator", "creator") or (
@@ -16,16 +17,90 @@ def text_access(member):
     )
 
 
+def classify_membership(member):
+    """Canonical membership state based on actual native text access."""
+    if member.status == "kicked":
+        return "Banned"
+    if not present(member):
+        return "Left"
+    return "Active" if text_access(member) else "Restricted"
+
+
+@asynccontextmanager
+async def membership_operation_lock(telegram_id):
+    """Serialize native moderation/gate operations independently of SQL inserts."""
+    async with db.POOL.acquire() as conn:
+        key=str(telegram_id)
+        await conn.execute("SELECT pg_advisory_lock(75214,hashtext($1::text))",key)
+        try:
+            yield conn
+        finally:
+            await conn.execute("SELECT pg_advisory_unlock(75214,hashtext($1::text))",key)
+
+
+async def active_sanction(conn,telegram_id):
+    return bool(await conn.fetchval("""SELECT 1 FROM moderation_operations o
+        WHERE o.chat_id=$1 AND o.telegram_id=$2
+        AND o.action IN ('mute','ban') AND o.result IN ('pending','success','unknown')
+        AND (o.expires_at IS NULL OR o.expires_at>NOW())
+        AND NOT EXISTS (SELECT 1 FROM moderation_operations r
+            WHERE r.chat_id=o.chat_id AND r.telegram_id=o.telegram_id
+              AND r.id>o.id AND r.result='success'
+              AND ((o.action='mute' AND r.action='unmute') OR (o.action='ban' AND r.action='unban')))
+        LIMIT 1""",settings.main_group_id,telegram_id))
+
+
+async def pending_gate(conn,telegram_id):
+    return await conn.fetchrow("""SELECT nonce FROM verification_sessions
+        WHERE chat_id=$1 AND telegram_id=$2 AND completed_at IS NULL""",settings.main_group_id,telegram_id)
+
+
+async def verification_retry_keyboard(telegram_id):
+    """Reissue the same personal token; never create or unmute a gate here."""
+    async with db.POOL.acquire() as conn:
+        session=await pending_gate(conn,telegram_id)
+    if not session:return None
+    return InlineKeyboardMarkup([[InlineKeyboardButton(
+        "Verifikasi & masuk",callback_data=f"vgate:{session['nonce']}:{telegram_id}")]])
+
+
+async def refresh_member_access(bot,user,record):
+    """Return (record, deny_reason, native_member) from a fresh live check.
+    A stale DB Active state never grants access without native membership.
+    """
+    if not record:return None,"not_member",None
+    rec=dict(record)
+    try:
+        actual=await bot.get_chat_member(settings.main_group_id,user.id)
+        native=classify_membership(actual)
+        reason=await registration_block_reason(actual,user.id)
+        if rec["status"]=="Banned":
+            reason="muted"
+        elif native!="Active" or not reason:
+            await sync_membership(user.id,native)
+            rec["status"]=native
+        # Refresh current native username, even if it was removed.
+        if getattr(user,"username",None)!=rec.get("username"):
+            async with db.POOL.acquire() as conn:
+                await conn.execute("UPDATE users SET username=$1 WHERE telegram_id=$2",getattr(user,"username",None),user.id)
+            rec["username"]=getattr(user,"username",None)
+        if not reason and actual.status=="creator" and user.id!=settings.owner_id and rec.get("role_name")!="Founder":
+            await ensure_registered(user,activate=True,telegram_status="creator")
+            rec.update(role_name="Founder",hierarchy_level=1)
+        return rec,reason,actual
+    except Exception:
+        return rec,"unavailable",None
+
+
 async def registration_block_reason(member,telegram_id):
     """Do not bypass join verification or a genuine Telegram mute."""
     if not present(member):
         return "not_member"
     async with db.POOL.acquire() as conn:
-        pending=await conn.fetchrow("""SELECT nonce FROM verification_sessions
-            WHERE chat_id=$1 AND telegram_id=$2 AND completed_at IS NULL""",
-            settings.main_group_id,telegram_id)
-    if pending:
-        return "pending_verification"
+        pending=await pending_gate(conn,telegram_id)
+        sanction=await active_sanction(conn,telegram_id)
+    if sanction:return "muted"
+    if pending:return "pending_verification"
     if not text_access(member):
         return "muted"
     return None
@@ -34,7 +109,7 @@ async def registration_block_reason(member,telegram_id):
 def registration_message(reason):
     return {
         "not_member":"Akun Telegram ini belum terdaftar sebagai anggota grup utama. Join grup utama dulu, lalu buka /start.",
-        "pending_verification":"Verifikasi masuk grup belum selesai. Tekan tombol Verifikasi & masuk milikmu di grup. Jika tombol tidak ada, hubungi staff.",
+        "pending_verification":"Verifikasi masuk grup belum selesai. Tekan tombol Verifikasi & masuk milikmu. Jika belum berhasil, hubungi staff.",
         "muted":"Akunmu masih dibatasi untuk chat di grup utama. Hubungi pemilik grup atau operator.",
         "unavailable":"Keanggotaan belum bisa dicek. Coba lagi atau hubungi staff.",
         "storage":"Pendaftaran belum berhasil disimpan. Hubungi staff; tidak perlu mengulang berkali-kali.",
@@ -103,7 +178,10 @@ async def ensure_registered(user, *, activate=False, telegram_status=None):
             return code, True
 
 async def sync_membership(telegram_id, status):
+    """Backfill absent membership only from verified native status; preserve bans."""
     async with db.POOL.acquire() as conn:
-        await conn.execute("""UPDATE memberships m SET status=$2,updated_at=NOW()
-            FROM users u WHERE u.id=m.user_id AND u.telegram_id=$1
-            AND (m.status != 'Banned' OR $2='Banned')""",telegram_id,status)
+        await conn.execute("""INSERT INTO memberships(user_id,status)
+            SELECT id,$2 FROM users WHERE telegram_id=$1
+            ON CONFLICT(user_id) DO UPDATE SET status=EXCLUDED.status,updated_at=NOW()
+            WHERE memberships.status IS DISTINCT FROM EXCLUDED.status
+              AND (memberships.status!='Banned' OR EXCLUDED.status='Banned')""",telegram_id,status)

@@ -174,7 +174,7 @@ async def ship_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text(
         f"<b>{settings.circle_name} • COMPATIBILITY INDEX</b>\n\n"
         f"• Pair: <b>{html.escape(name_a)}</b> × <b>{html.escape(name_b)}</b>\n"
-        f"• Chemistry: <code>[{bar}]</code> <b>{score}%</b>",
+        f"• Chemistry: <code>[{bar}]</code> <b>{score}%</b>\n\n<i>Game hiburan, bukan penilaian hubungan sebenarnya.</i>",
         parse_mode="HTML",
     )
 
@@ -192,9 +192,24 @@ async def roast_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         f"{target_name} punya standar tinggi, sayang kuota internet dan jam tidurnya tidak ikut standar itu.",
     ]
     await update.message.reply_text(
-        f"<b>{settings.circle_name} • LIGHT ROAST</b>\n\n{html.escape(random.choice(roasts))}",
+        f"<b>{settings.circle_name} • LIGHT ROAST</b>\n\n{html.escape(random.choice(roasts))}\n\n<i>Hanya candaan; lewati jika tidak nyaman.</i>",
         parse_mode="HTML",
     )
+
+
+# The rank and top share one eligibility and tie-break policy. Membership is
+# the population; message_count is historical observed activity, not a score.
+_RANKED_MEMBERS = """
+WITH ranked AS (
+    SELECT u.id, u.member_code, u.display_name,
+           COALESCE(u.message_count,0) AS message_count,
+           ROW_NUMBER() OVER (ORDER BY COALESCE(u.message_count,0) DESC, u.id ASC) AS position,
+           COUNT(*) OVER () AS total
+    FROM users u JOIN memberships m ON m.user_id=u.id
+    WHERE m.status='Active'
+)
+"""
+_ACTIVITY_NOTE = "Total pesan grup yang tercatat oleh bot, bukan ukuran kualitas atau keaktifan hari ini."
 
 
 @require_member
@@ -202,19 +217,25 @@ async def rank_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.message or db.POOL is None:
         return
 
-    target = await resolve_target_member(update, context.args) or context.user_data["member"]
+    requested = bool(context.args or getattr(update.message,"reply_to_message",None))
+    target = (await resolve_target_member(update, context.args)) if requested else context.user_data["member"]
+    if not target:
+        await update.message.reply_text("Anggota tidak ditemukan. Gunakan /rank @username atau ID member.")
+        return
     async with db.POOL.acquire() as conn:
-        pos = await conn.fetchval(
-            "SELECT COUNT(*) + 1 FROM users WHERE message_count > $1",
-            target["message_count"],
+        row = await conn.fetchrow(
+            _RANKED_MEMBERS+" SELECT * FROM ranked WHERE id=$1", target["id"]
         )
-        total = await conn.fetchval("SELECT COUNT(*) FROM users")
+    if not row:
+        await update.message.reply_text("Anggota tersebut tidak termasuk anggota aktif Ruthless.")
+        return
 
     await update.message.reply_text(
-        f"<b>{settings.circle_name} • ACTIVITY RANK</b>\n\n"
-        f"• Member: <code>{target['member_code']}</code> (<b>{html.escape(target['display_name'])}</b>)\n"
-        f"• Peringkat: <b>#{pos} dari {total}</b>\n"
-        f"• Total Pesan: <b>{target['message_count']:,}</b>",
+        f"<b>{html.escape(settings.circle_name)} • AKTIVITAS TERCATAT</b>\n\n"
+        f"• Member: <code>{html.escape(str(row['member_code']))}</code> (<b>{html.escape(row['display_name'])}</b>)\n"
+        f"• Peringkat: <b>#{row['position']} dari {row['total']}</b> anggota aktif\n"
+        f"• Total pesan: <b>{row['message_count']:,}</b>\n\n"
+        f"<i>{_ACTIVITY_NOTE}</i>",
         parse_mode="HTML",
     )
 
@@ -225,24 +246,17 @@ async def top_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
 
     async with db.POOL.acquire() as conn:
-        rows = await conn.fetch(
-            """
-            SELECT member_code, display_name, message_count
-            FROM users
-            ORDER BY message_count DESC, id ASC
-            LIMIT 10
-            """
-        )
+        rows = await conn.fetch(_RANKED_MEMBERS+" SELECT * FROM ranked ORDER BY position LIMIT 10")
 
     if not rows:
-        await update.message.reply_text("Belum ada data peringkat.")
+        await update.message.reply_text("Belum ada anggota aktif yang terdaftar.")
         return
 
-    lines = [f"<b>{settings.circle_name} • TOP 10 ACTIVE MEMBERS</b>\n"]
-    for idx, r in enumerate(rows, start=1):
+    lines = [f"<b>{html.escape(settings.circle_name)} • TOP PESAN TERCATAT ({len(rows)})</b>\n"]
+    for r in rows:
         lines.append(
-            f"<b>#{idx}</b> <code>{r['member_code']}</code> {html.escape(r['display_name'])} — "
-            f"<b>{r['message_count']:,}</b> msgs"
+            f"<b>#{r['position']}</b> <code>{html.escape(str(r['member_code']))}</code> {html.escape(r['display_name'])} — "
+            f"<b>{r['message_count']:,}</b> pesan"
         )
-
+    lines.append(f"\n<i>{_ACTIVITY_NOTE}</i>")
     await update.message.reply_text("\n".join(lines), parse_mode="HTML")

@@ -1,11 +1,13 @@
 import html
+import asyncio
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import ContextTypes
 from bot import database as db
 from bot.config import settings
 from bot.handlers.dashboard import get_dynamic_setting
 from bot.utils.card_generator import generate_member_card
-from bot.utils.permissions import get_member_record
+from bot.utils.permissions import get_member_record, is_owner
+from bot.lifecycle import refresh_member_access, registration_message
 from bot.utils.ui_helper import edit_tracked_panel, smart_render
 
 
@@ -41,10 +43,15 @@ async def fetch_telegram_avatar_bytes(context: ContextTypes.DEFAULT_TYPE, telegr
 from bot.utils.panel_flow import keyboard,valid_panel,begin,flow_valid,call_handler
 from bot.handlers import christmas
 
+def unsent_enabled():
+    return bool(settings.main_channel_id and settings.menfess_channel_id)
+
 def member_home_keyboard(rec=None):
+    if rec and rec.get("status")!="Active":
+        return keyboard([[("Status saya","mem:check"),("Bantuan","mem:help")]])
     rows=[[("Profil","mem:profile"),("Circle","mem:circle")],
           [("Roleplay","mem:rp"),("Bantuan","mem:help")]]
-    if settings.main_channel_id and settings.menfess_channel_id:
+    if unsent_enabled():
         rows.append([("Unsent · Menfess","mf:home")])
     if rec and rec.get("status")=="Active" and christmas.seasonal():
         rows.append([("Join Christmas","mem:christmas")])
@@ -71,6 +78,8 @@ FORMS={
     "complaint":("Keluhan untuk staff","mem:help"),
     "confess":("Pesan anonim bagi member lain. Staff dapat mengetahui identitas pengirim.","mem:help"),
     "find":("Nama, @username atau Member ID","mem:circle"),
+    "help_find":("Cari fitur atau bantuan","mem:help"),
+    "report":("Member ID atau @username diikuti alasan laporan","mem:help"),
 }
 READ_ACTIONS={
     "mem:rules":("circle","rules_cmd","mem:circle"),
@@ -85,22 +94,59 @@ READ_ACTIONS={
     "mem:starter":("roleplay","starter_cmd","mem:rp"),
 }
 
-async def _directory(conn,offset=0,search=""):
+async def _directory(conn,offset=0,search="",scope="all"):
     pattern="%"+search.lstrip("@")+"%"
-    rows=await conn.fetch("""SELECT u.member_code,u.display_name,u.username,r.name AS role_name
+    rows=await conn.fetch("""SELECT u.id,u.member_code,u.display_name,u.username,r.name AS role_name
         FROM users u JOIN roles r ON u.role_id=r.id JOIN memberships m ON m.user_id=u.id
         WHERE m.status='Active' AND (u.display_name ILIKE $1 OR u.member_code ILIKE $1 OR COALESCE(u.username,'') ILIKE $1)
         ORDER BY u.id LIMIT 7 OFFSET $2""",pattern,offset)
-    lines=[f"<code>{r['member_code']}</code> · {html.escape(r['display_name'])}" for r in rows[:6]]
-    btn=[]
-    if offset:btn.append(("Sebelumnya",f"mem:list:{max(0,offset-6)}"))
-    if len(rows)>6:btn.append(("Berikutnya",f"mem:list:{offset+6}"))
-    buttons=[btn] if btn else []
+    buttons=[[(f"{r['member_code']} · {r['display_name'][:32]}",f"mem:member:{r['id']}:{scope}:{offset}")] for r in rows[:6]]
+    nav=[]
+    if offset:nav.append(("Sebelumnya",f"mem:list:{scope}:{max(0,offset-6)}"))
+    if len(rows)>6:nav.append(("Berikutnya",f"mem:list:{scope}:{offset+6}"))
+    if nav:buttons.append(nav)
     buttons.append([("Cari anggota","mem:form:find")])
-    return "<b>Anggota</b>\n"+("\n".join(lines) or "Tidak ada hasil."),back("mem:circle",buttons)
+    if scope=="search":buttons.append([("Semua anggota","mem:list:0")])
+    text="<b>Anggota</b>\n"+(f"Hasil: {html.escape(search)}\n" if scope=="search" else "")+("Pilih anggota." if rows else "Tidak ada hasil.")
+    return text,back("mem:circle",buttons)
+
+
+async def _directory_profile(conn,member_id,scope,offset):
+    row=await conn.fetchrow("""SELECT u.member_code,u.display_name,u.username,r.name AS role_name
+        FROM users u JOIN roles r ON u.role_id=r.id JOIN memberships m ON m.user_id=u.id
+        WHERE u.id=$1 AND m.status='Active'""",member_id)
+    kb=back(f"mem:list:{scope}:{offset}")
+    if not row:return "Anggota tidak tersedia.",kb
+    username=f"\n@{html.escape(row['username'])}" if row.get("username") else ""
+    return (f"<b>{html.escape(row['display_name'])}</b>\n<code>{html.escape(row['member_code'])}</code> · {html.escape(row['role_name'])}"+username,kb)
+
+
+HELP_ROWS=[
+    ("Member Pass","mem:card",("kartu","id","pass","foto","profil")),
+    ("Anggota","mem:list:0",("member","anggota","cari","directory")),
+    ("Status saya","mem:check",("aktif","verifikasi","status","mute")),
+    ("Peraturan","mem:rules",("aturan","rule","peraturan")),
+    ("Agenda","mem:events",("event","agenda","acara")),
+    ("Karakter","mem:rp_char",("roleplay","karakter","rp")),
+    ("Saran","mem:form:suggest",("saran","bantuan","ide")),
+    ("Keluhan","mem:form:complaint",("keluhan","lapor","aduan","bantuan")),
+    ("Lapor anggota","mem:form:report",("report","lapor","anggota","aduan")),
+    ("Status bantuan","mem:feedback",("lapor","keluhan","status","bantuan")),
+]
+
+
+def _help_search(value):
+    words=value.casefold().split()
+    rows=list(HELP_ROWS)
+    if unsent_enabled():rows.append(("Unsent","mf:home",("menfess","anonim","unsent")))
+    matches=[[(name,action)] for name,action,aliases in rows
+             if all(word in (" ".join((name,*aliases))).casefold() for word in words)]
+    return ("<b>Hasil bantuan</b>\n"+("Pilih fitur." if matches else "Tidak ada fitur yang cocok. Coba kata lain."),
+            back("mem:help",matches+[[("Cari lagi","mem:form:help_find")]]))
+
 
 async def member_callback(update,context):
-    from bot.handlers import circle, member, roleplay, social, dashboard
+    from bot.handlers import circle, member, roleplay, social, dashboard, moderation
     modules={"circle":circle,"member":member,"roleplay":roleplay,"social":social}
     q=update.callback_query
     if not q or db.POOL is None:
@@ -113,11 +159,24 @@ async def member_callback(update,context):
         await q.answer("Selesaikan verifikasi dahulu.",show_alert=True);return
     rec=dict(rec)
     action=q.data
-    if context.user_data.get("unsent_draft"):context.user_data["unsent_draft"].pop("input",None)
-    recovery={"mem:home","mem:profile","mem:help","mem:check","mem:rules","mem:form:complaint","mem:confirm","mem:feedback"}
-    if rec["status"]!="Active" and action not in recovery:
-        await q.answer("Akses circle terbatas. Cek status atau hubungi staff.",show_alert=True);return
+    if context.user_data.get("unsent_draft"):
+        context.user_data["unsent_draft"].pop("input",None)
+        context.user_data["unsent_draft"].pop("previewed",None)
+    recovery={"mem:home","mem:help","mem:check","mem:rules","mem:form:complaint","mem:confirm","mem:feedback","mem:form:help_find"}
+    # Confirm is a recovery action only for a complaint; other writes require
+    # a new live check immediately before executing the confirmed operation.
+    pending=context.user_data.get("mem_awaiting",{})
+    safe=(action in recovery or action.startswith("mem:feedback:")) and (action!="mem:confirm" or pending.get("kind")=="complaint")
+    actual=None
+    if not safe or action=="mem:home":
+        rec,reason,actual=await refresh_member_access(context.bot,q.from_user,rec)
+        if reason and not safe:
+            await q.answer(registration_message(reason),show_alert=True);return
+        if reason:
+            rec={**rec,"status":"Restricted"}
     flow=flow_valid(context,"mem_awaiting",q.message.chat_id)
+    if flow and flow.get("panel")!=q.message.message_id:
+        context.user_data.pop("mem_awaiting",None);flow=None
     if action!="mem:confirm":
         context.user_data.pop("mem_awaiting",None)
         context.user_data.pop("admin_awaiting",None)
@@ -132,7 +191,7 @@ async def member_callback(update,context):
             context.user_data["mem_awaiting"]["panel"]=panel.message_id
         return
     elif action=="mem:staff_panel":
-        if (rec.get("hierarchy_level") or 6)>5 or rec["status"]!="Active":
+        if (rec.get("hierarchy_level") or 6)>5 or rec["status"]!="Active" or (not is_owner(q.from_user.id) and (not actual or actual.status not in ("administrator","creator") or rec.get("role_name")=="Founder" and actual.status!="creator")):
             text="Akses staff tidak tersedia."
         else:
             async with db.POOL.acquire() as conn:
@@ -158,10 +217,10 @@ async def member_callback(update,context):
     elif action=="mem:circle":
         text="<b>Circle</b>\nKenali anggota, cek agenda, atau ikut obrolan circle."
         kb=back("mem:home",[[("Anggota","mem:list:0"),("Peraturan","mem:rules")],
-            [("Agenda","mem:events"),("Staff","mem:staff")],[("Interaksi","mem:social"),("Unsent","mf:home")]])
+            [("Agenda","mem:events"),("Staff","mem:staff")],[("Interaksi","mem:social")]+([("Unsent","mf:home")] if unsent_enabled() else [])])
     elif action=="mem:social":
         text="<b>Interaksi</b>\nMulai obrolan dengan pertanyaan, quote atau kegiatan harian."
-        kb=back("mem:circle",[[("Daily","mem:daily"),("Pertanyaan","mem:question")],[("Quote","mem:quote"),("Unsent","mf:home")]])
+        kb=back("mem:circle",[[("Daily","mem:daily"),("Pertanyaan","mem:question")],[("Quote","mem:quote")]+([("Unsent","mf:home")] if unsent_enabled() else [])])
     elif action=="mem:rp":
         text="<b>Roleplay</b>\nBangun karakter dan cerita kamu.\nAtur face claim sebelum bermain."
         kb=back("mem:home",[[("Karakter","mem:rp_char"),("Face claim","mem:rp_fc")],[("Starter","mem:starter"),("Scene","mem:rp_scene")]])
@@ -176,17 +235,22 @@ async def member_callback(update,context):
         kb=back("mem:rp")
     elif action=="mem:help":
         text="<b>Bantuan</b>\nSaran dan keluhan dikirim ke staff. Staff dapat melihat identitas pengirim."
-        kb=back("mem:home",[[("Saran","mem:form:suggest"),("Keluhan","mem:form:complaint")],[("Status saya","mem:check"),("Status bantuan","mem:feedback")],[("Peraturan","mem:rules")]])
-    elif action=="mem:feedback":
+        kb=back("mem:home",[[("Saran","mem:form:suggest"),("Keluhan","mem:form:complaint")],[("Status saya","mem:check"),("Status bantuan","mem:feedback")],[("Lapor anggota","mem:form:report"),("Peraturan","mem:rules")],[("Cari bantuan","mem:form:help_find")]])
+    elif action=="mem:feedback" or action.startswith("mem:feedback:"):
+        try: offset=max(0,int(action.rsplit(":",1)[-1])) if action!="mem:feedback" else 0
+        except ValueError: offset=0
         async with db.POOL.acquire() as conn:
-            rows=await conn.fetch("SELECT id,kind,status FROM member_feedback WHERE telegram_id=$1 ORDER BY id DESC LIMIT 8",q.from_user.id)
-        text="<b>Bantuan saya</b>\n"+("\n".join(f"#{r['id']} · {r['kind']} · {r['status']}" for r in rows) or "Belum ada saran atau keluhan.")
-        kb=back("mem:help")
+            rows=await conn.fetch("SELECT id,kind,status FROM member_feedback WHERE telegram_id=$1 ORDER BY id DESC LIMIT 9 OFFSET $2",q.from_user.id,offset)
+        text="<b>Bantuan saya</b>\n"+("\n".join(f"#{r['id']} · {html.escape(r['kind'])} · {html.escape(r['status'])}" for r in rows[:8]) or "Belum ada saran atau keluhan.")
+        nav=[]
+        if offset:nav.append(("Sebelumnya",f"mem:feedback:{max(0,offset-8)}"))
+        if len(rows)>8:nav.append(("Berikutnya",f"mem:feedback:{offset+8}"))
+        kb=back("mem:help",[nav] if nav else [])
     elif action=="mem:card":
         async with db.POOL.acquire() as conn:
             rec["char_name"]=await conn.fetchval("SELECT char_name FROM characters WHERE user_id=$1",rec["id"])
         avatar=await fetch_ic_photo_bytes(context,rec["telegram_id"])
-        buf=generate_member_card(member=rec,avatar_bytes=avatar)
+        buf=await asyncio.to_thread(generate_member_card,member=rec,avatar_bytes=avatar)
         sent=await context.bot.send_photo(q.message.chat_id,buf,caption=f"Member Pass · {rec['member_code']}",reply_markup=back("mem:profile"))
         context.user_data["ui_panel_msg_id"]=sent.message_id
         context.user_data["ui_panel_chat_id"]=sent.chat_id
@@ -194,10 +258,22 @@ async def member_callback(update,context):
         except Exception: pass
         return
     elif action.startswith("mem:list:"):
-        try: offset=max(0,int(action.split(":")[-1]))
+        parts=action.split(":")
+        scope=parts[2] if len(parts)==4 and parts[2] in {"search","all"} else "all"
+        try: offset=max(0,int(parts[-1]))
         except ValueError: offset=0
+        search=context.user_data.get("member_search","") if scope=="search" else ""
+        if scope=="all":context.user_data.pop("member_search",None)
         async with db.POOL.acquire() as conn:
-            text,kb=await _directory(conn,offset,context.user_data.get("member_search","") if offset else "")
+            text,kb=await _directory(conn,offset,search,scope)
+    elif action.startswith("mem:member:"):
+        try:
+            _,_,member_id,scope,offset=action.split(":")
+            if scope not in {"all","search"}:raise ValueError
+            async with db.POOL.acquire() as conn:
+                text,kb=await _directory_profile(conn,int(member_id),scope,max(0,int(offset)))
+        except ValueError:
+            text="Anggota tidak tersedia.";kb=back("mem:circle")
     elif action in READ_ACTIONS:
         mod,func,prev=READ_ACTIONS[action]
         text=await call_handler(getattr(modules[mod],func),update,context);kb=back(prev)
@@ -210,7 +286,7 @@ async def member_callback(update,context):
         kb=back("mem:events")
     elif action=="mem:form:confess":
         text="Confess pindah ke Unsent, channel khusus untuk menfess."
-        kb=back("mem:social",[[("Buka Unsent","mf:home")]])
+        kb=back("mem:social",[[("Buka Unsent","mf:home")]] if unsent_enabled() else [])
     elif action.startswith("mem:form:") and action.split(":")[-1] in FORMS:
         kind=action.split(":")[-1];label,prev=FORMS[kind]
         begin(context,"mem_awaiting",kind,q)
@@ -218,10 +294,7 @@ async def member_callback(update,context):
         kb=keyboard([[("Batal",prev)]])
     elif action.startswith("mem:rsvp_cancel:"):
         eid=int(action.split(":")[-1])
-        async with db.POOL.acquire() as conn:
-            result=await conn.execute("""DELETE FROM attendance a USING events e
-                WHERE e.id=a.event_id AND e.id=$1 AND a.user_id=$2 AND e.event_time>=NOW() AND e.status='Scheduled'""",eid,rec["id"])
-        text="RSVP dibatalkan." if result!="DELETE 0" else "Tidak ada RSVP aktif.";kb=back("mem:events")
+        text=await circle.cancel_attendance(eid,rec["id"]);kb=back("mem:events")
     elif action=="mem:unclaim":
         begin(context,"mem_awaiting","unclaim",q)
         context.user_data["mem_awaiting"]["value"]="lepas"
@@ -245,23 +318,33 @@ async def member_callback(update,context):
             text="Profil diperbarui.";kb=back("mem:profile")
         else:
             handlers={"character":roleplay.character_cmd,"claim":roleplay.claim_cmd,"unclaim":roleplay.unclaim_cmd,
-                "suggest":circle.suggest_cmd,"complaint":circle.complaint_cmd,"confess":social.confess_cmd}
+                "suggest":circle.suggest_cmd,"complaint":circle.complaint_cmd,"confess":social.confess_cmd,"report":moderation.report_cmd}
             if kind in handlers:
-                text=await call_handler(handlers[kind],update,context,[val] if kind!="unclaim" else [])
+                text=await call_handler(handlers[kind],update,context,val.split() if kind=="report" else [val] if kind!="unclaim" else [])
                 kb=back(FORMS.get(kind,("","mem:rp"))[1])
-    await smart_render(q,context,text,kb)
+    panel=await smart_render(q,context,text,kb)
+    if panel and context.user_data.get("mem_awaiting"):
+        context.user_data["mem_awaiting"]["panel"]=panel.message_id
 
 async def handle_member_interactive_input(update,context):
     if not update.message or not update.effective_chat or update.effective_chat.type!="private":
         return False
     flow=flow_valid(context,"mem_awaiting",update.effective_chat.id)
     if not flow or "value" in flow: return False
+    if flow.get("panel")!=context.user_data.get("ui_panel_msg_id") or context.user_data.get("ui_panel_chat_id")!=update.effective_chat.id:
+        context.user_data.pop("mem_awaiting",None);return False
     rec=await get_member_record(update.effective_user.id)
     kind=flow["kind"]
-    if not rec or (rec["status"]!="Active" and kind!="complaint"):
+    if not rec:
         context.user_data.pop("mem_awaiting",None);return False
     if kind=="christmas_photo":
         return await christmas.handle_upload(update,context,flow)
+    if kind not in ("complaint","help_find"):
+        rec,reason,_=await refresh_member_access(context.bot,update.effective_user,rec)
+        if reason:
+            context.user_data.pop("mem_awaiting",None)
+            await update.message.reply_text(registration_message(reason))
+            return True
     if kind=="ic_photo":
         msg=update.message
         if not msg.photo or msg.media_group_id or (msg.photo[-1].file_size or 0)>10*1024*1024:
@@ -274,17 +357,26 @@ async def handle_member_interactive_input(update,context):
         return True
     if not update.message.text:return False
     val=(update.message.text or "").strip()
-    cap={"name":64,"bio":250,"character":350,"claim":64,"suggest":600,"complaint":600,"confess":600,"find":64}.get(kind,0)
+    cap={"name":64,"bio":250,"character":350,"claim":64,"suggest":600,"complaint":600,"confess":600,"find":64,"help_find":64,"report":600}.get(kind,0)
     if not val or len(val)>cap:
         await update.message.reply_text(f"Isi 1–{cap} karakter atau pilih Batal di panel.")
+        return True
+    if kind=="report" and len(val.split(maxsplit=1))!=2:
+        await update.message.reply_text("Isi Member ID atau @username, spasi, lalu alasan laporan. Contoh: RTH-0001 spam.")
+        return True
+    if kind=="help_find":
+        context.user_data.pop("mem_awaiting",None)
+        text,kb=_help_search(val)
+        await edit_tracked_panel(context,update.message,text,kb)
         return True
     if kind=="find":
         context.user_data.pop("mem_awaiting",None)
         context.user_data["member_search"]=val
         async with db.POOL.acquire() as conn:
-            text,kb=await _directory(conn,0,val)
+            text,kb=await _directory(conn,0,val,"search")
         await edit_tracked_panel(context,update.message,text,kb)
         return True
     flow["value"]=val
     await edit_tracked_panel(context,update.message,"<b>Konfirmasi</b>\n"+html.escape(val),keyboard([[("Simpan / kirim","mem:confirm"),("Batal",FORMS[kind][1])]]))
+    flow["panel"]=context.user_data.get("ui_panel_msg_id")
     return True

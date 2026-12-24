@@ -1,4 +1,5 @@
 import io
+import asyncio
 import os
 import tempfile
 import unittest
@@ -23,6 +24,15 @@ def png(size,color,mode="RGB"):
     out=io.BytesIO()
     Image.new(mode,size,color).save(out,"PNG")
     return out.getvalue()
+
+
+def app_context(user_data=None):
+    tasks=[]
+    def create_task(coro):
+        task=asyncio.create_task(coro)
+        tasks.append(task)
+        return task
+    return S(user_data=user_data or {},bot=S(send_message=AsyncMock()),application=S(create_task=create_task),tasks=tasks)
 
 
 class ChristmasTest(unittest.IsolatedAsyncioTestCase):
@@ -83,10 +93,11 @@ class ChristmasTest(unittest.IsolatedAsyncioTestCase):
             self.assertIn("belum aktif",msg.reply_text.await_args.args[0])
 
     async def test_event_profile_uses_telegram_not_ic(self):
-        ctx=S(user_data={},bot=S())
+        ctx=app_context()
         q=S(message=S(chat_id=17,message_id=9),from_user=S(id=17))
-        with patch.object(c,"available",return_value=True),patch.object(c,"_telegram_photo",AsyncMock(return_value=b"image")) as profile,patch.object(c,"_own_photo",AsyncMock()) as ic,patch.object(c,"_send_art",AsyncMock()) as send:
+        with patch.object(c,"available",return_value=True),patch.object(c,"_active",AsyncMock(return_value=True)),patch.object(c,"_telegram_photo",AsyncMock(return_value=b"image")) as profile,patch.object(c,"_own_photo",AsyncMock()) as ic,patch.object(c,"_send_art",AsyncMock()) as send:
             text,kb=await c.action(q,ctx,"mem:christmas:telegram:frame")
+            await asyncio.gather(*ctx.tasks)
             profile.assert_awaited_once_with(ctx,17)
             ic.assert_not_awaited()
             send.assert_awaited_once_with(ctx,17,17,"frame",b"image",mode="fit")
@@ -94,9 +105,9 @@ class ChristmasTest(unittest.IsolatedAsyncioTestCase):
             self.assertIn("Kirim foto",str(kb))
 
     async def test_routed_upload_once_and_no_profile_write(self):
-        ctx=S(user_data={"ui_panel_msg_id":9,"ui_panel_chat_id":17},bot=S())
+        ctx=app_context({"ui_panel_msg_id":9,"ui_panel_chat_id":17})
         q=S(message=S(chat_id=17,message_id=9),from_user=S(id=17))
-        with patch.object(c,"available",return_value=True):
+        with patch.object(c,"available",return_value=True),patch.object(c,"_active",AsyncMock(return_value=True)):
             await c.action(q,ctx,"mem:christmas:upload:frame")
             flow=flow_valid(ctx,"mem_awaiting",17)
             self.assertEqual(flow["kind"],"christmas_photo")
@@ -105,6 +116,8 @@ class ChristmasTest(unittest.IsolatedAsyncioTestCase):
             with patch.object(main.menfess,"handle_input",AsyncMock(return_value=False)),patch.object(m,"get_member_record",AsyncMock(return_value={"status":"Active"})),patch.object(c,"_download",AsyncMock(return_value=b"image")),patch.object(c,"_send_art",AsyncMock()) as send,patch.object(c,"edit_tracked_panel",AsyncMock()):
                 with self.assertRaises(ApplicationHandlerStop):
                     await main.route_interactive_text_inputs(upd,ctx)
+                self.assertNotIn("mem_awaiting",ctx.user_data)
+                await asyncio.gather(*ctx.tasks)
                 send.assert_awaited_once_with(ctx,17,17,"frame",b"image",mode="cover")
                 self.assertNotIn("mem_awaiting",ctx.user_data)
                 await main.route_interactive_text_inputs(upd,ctx)

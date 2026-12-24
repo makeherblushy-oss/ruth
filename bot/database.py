@@ -317,6 +317,9 @@ async def init_db() -> None:
                 created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), completed_at TIMESTAMPTZ,
                 PRIMARY KEY(chat_id,telegram_id)
             );
+            ALTER TABLE verification_sessions ADD COLUMN IF NOT EXISTS restriction_state TEXT NOT NULL DEFAULT 'legacy';
+            ALTER TABLE verification_sessions ADD COLUMN IF NOT EXISTS previous_permissions TEXT;
+            ALTER TABLE moderation_operations ADD COLUMN IF NOT EXISTS previous_permissions TEXT;
             DO $mig$ BEGIN
                 IF EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='moderation_logs' AND column_name='actor_telegram_id') THEN
                     EXECUTE 'UPDATE moderation_logs SET actor_id=COALESCE(actor_id,actor_telegram_id)';
@@ -355,6 +358,15 @@ async def init_db() -> None:
         ]
         for idx_sql in unique_indexes:
             await conn.execute(idx_sql)
+
+        # A missing membership is not evidence of eligibility. Live access checks
+        # can restore it after verification; never inject an Active status here.
+        await conn.execute("""
+            INSERT INTO memberships(user_id,status)
+            SELECT u.id,'Inactive' FROM users u WHERE NOT EXISTS
+                (SELECT 1 FROM memberships m WHERE m.user_id=u.id)
+            ON CONFLICT(user_id) DO NOTHING
+        """)
 
         for role_name, lvl in DEFAULT_ROLES:
             await conn.execute(

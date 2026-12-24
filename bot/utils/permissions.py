@@ -5,6 +5,7 @@ from telegram import Update
 from telegram.ext import ContextTypes
 from bot import database as db
 from bot.config import settings
+from bot.lifecycle import refresh_member_access,registration_message
 
 ROLE_LEVELS: dict[str, int] = {
     "Founder": 1,
@@ -37,7 +38,7 @@ async def get_member_record(telegram_id: int):
                 u.message_count,
                 r.name AS role_name,
                 r.hierarchy_level,
-                COALESCE(m.status, 'Active') AS status
+                COALESCE(m.status, 'Inactive') AS status
             FROM users u
             LEFT JOIN roles r ON u.role_id = r.id
             LEFT JOIN memberships m ON m.user_id = u.id
@@ -61,12 +62,12 @@ def require_member(func):
                     parse_mode="HTML",
                 )
             return
-        state=record["status"]
-        recovery={"profile_cmd","card_cmd","check_cmd","rules_cmd","complaint_cmd","status_cmd"}
-        if state!="Active" and func.__name__ not in recovery and not is_owner(tg_user.id):
-            if update.message:
-                await update.message.reply_text("Akses circle terbatas. Gunakan /check atau /complaint untuk meminta bantuan.")
-            return
+        recovery={"check_cmd","rules_cmd","complaint_cmd","status_cmd"}
+        if func.__name__ not in recovery:
+            record,reason,_=await refresh_member_access(context.bot,tg_user,record)
+            if reason:
+                if update.message:await update.message.reply_text(registration_message(reason))
+                return
         context.user_data["member"] = dict(record)
         return await func(update, context, *args, **kwargs)
 
@@ -91,9 +92,15 @@ def require_role(min_role: str):
                     )
                 return
 
-            if not is_owner(tg_user.id) and record["status"]!="Active":
-                if update.message:
-                    await update.message.reply_text("Akses staff tidak aktif.")
+            record,reason,actual=await refresh_member_access(context.bot,tg_user,record)
+            if reason or actual is None:
+                if update.message:await update.message.reply_text(registration_message(reason or "unavailable"))
+                return
+            if not is_owner(tg_user.id) and (
+                actual.status not in ("administrator","creator") or
+                (record.get("role_name")=="Founder" and actual.status!="creator")
+            ):
+                if update.message:await update.message.reply_text("Hak staff Telegram tidak aktif.")
                 return
             user_level = 1 if is_owner(tg_user.id) else (record["hierarchy_level"] or 6)
             if user_level > required_level:
@@ -126,11 +133,11 @@ async def resolve_target_member(update: Update, args: list[str] | None):
     async with db.POOL.acquire() as conn:
         if token.startswith("@"):
             uname = token[1:]
-            return await conn.fetchrow(
+            candidates=await conn.fetch(
                 """
                 SELECT u.id, u.telegram_id, u.member_code, u.username, u.display_name, u.bio,
                        u.joined_at, u.message_count, r.name AS role_name, r.hierarchy_level,
-                       COALESCE(m.status, 'Active') AS status
+                       COALESCE(m.status, 'Inactive') AS status
                 FROM users u
                 LEFT JOIN roles r ON u.role_id = r.id
                 LEFT JOIN memberships m ON m.user_id = u.id
@@ -138,13 +145,25 @@ async def resolve_target_member(update: Update, args: list[str] | None):
                 """,
                 uname,
             )
+            if len(candidates)!=1:return None
+            candidate=candidates[0]
+            try:
+                actual=await update.get_bot().get_chat_member(settings.main_group_id,candidate["telegram_id"])
+                actual_username=getattr(actual.user,"username",None)
+                if actual_username and actual_username.casefold()==uname.casefold():
+                    return candidate
+                await conn.execute("UPDATE users SET username=$1 WHERE telegram_id=$2",
+                    actual_username,candidate["telegram_id"])
+            except Exception:
+                pass
+            return None
 
         if token.upper().startswith(f"{settings.member_id_prefix.upper()}-"):
             return await conn.fetchrow(
                 """
                 SELECT u.id, u.telegram_id, u.member_code, u.username, u.display_name, u.bio,
                        u.joined_at, u.message_count, r.name AS role_name, r.hierarchy_level,
-                       COALESCE(m.status, 'Active') AS status
+                       COALESCE(m.status, 'Inactive') AS status
                 FROM users u
                 LEFT JOIN roles r ON u.role_id = r.id
                 LEFT JOIN memberships m ON m.user_id = u.id

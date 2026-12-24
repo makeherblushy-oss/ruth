@@ -4,7 +4,7 @@ from telegram import Update
 from telegram.ext import ContextTypes
 from bot import database as db
 from bot.config import settings
-from bot.lifecycle import ensure_registered,registration_block_reason,registration_message
+from bot.lifecycle import ensure_registered,registration_block_reason,registration_message,refresh_member_access,verification_retry_keyboard
 from bot.handlers.member_callbacks import fetch_ic_photo_bytes, member_home_keyboard, home_text
 from bot.utils.card_generator import generate_member_card
 from bot.utils.permissions import (
@@ -13,6 +13,14 @@ from bot.utils.permissions import (
     require_member,
     resolve_target_member,
 )
+
+
+async def _reply_registration_reason(update,user,reason):
+    keyboard=None
+    if reason=="pending_verification":
+        try:keyboard=await verification_retry_keyboard(user.id)
+        except Exception:pass
+    await update.message.reply_text(registration_message(reason),reply_markup=keyboard)
 
 
 async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -27,13 +35,16 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Buka Ruthless",url=f"https://t.me/{me.username}?start=hub")]]))
         return
     raw_rec = await get_member_record(user.id)
-    if raw_rec and user.id!=settings.owner_id and (raw_rec["role_name"]!="Founder"):
-        try:
-            actual=await context.bot.get_chat_member(settings.main_group_id,user.id)
-            if actual.status=="creator":
-                await ensure_registered(user,activate=True,telegram_status="creator")
-                raw_rec=await get_member_record(user.id)
-        except Exception:pass
+    if raw_rec:
+        raw_rec,reason,_=await refresh_member_access(context.bot,user,raw_rec)
+        if reason:
+            if reason=="pending_verification":
+                await _reply_registration_reason(update,user,reason);return
+            rec={**raw_rec,"status":"Restricted"}
+            sent=await update.message.reply_text(registration_message(reason)+"\n\n"+home_text(rec),
+                reply_markup=member_home_keyboard(rec),parse_mode="HTML")
+            context.user_data.update(ui_panel_msg_id=sent.message_id,ui_panel_chat_id=sent.chat_id)
+            return
     if not raw_rec:
         actual=None;reason=None
         try:
@@ -43,7 +54,7 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         except Exception:
             reason="unavailable"
         if reason:
-            await update.message.reply_text(registration_message(reason));return
+            await _reply_registration_reason(update,user,reason);return
         try:
             await ensure_registered(user,activate=True,telegram_status=actual.status if actual else None)
             raw_rec=await get_member_record(user.id)
@@ -56,12 +67,6 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if rec.get("status") == "Banned" and not is_owner(user.id):
         await update.message.reply_text("Akun dibatasi. Hubungi staff untuk review.")
         return
-    # Keep RP identity, ID and role; refresh only the current Telegram username.
-    if user.username and rec.get("username")!=user.username:
-        try:
-            async with db.POOL.acquire() as conn:
-                await conn.execute("UPDATE users SET username=$1 WHERE telegram_id=$2",user.username,user.id)
-        except Exception:logging.getLogger(__name__).warning("Username refresh unavailable")
     if getattr(context,"args",None) and context.args[0]=="unsent":
         from bot.handlers.menfess import cmd
         await cmd(update,context);return
@@ -87,6 +92,9 @@ async def register_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     user=update.effective_user
     existing=await get_member_record(user.id)
     if existing:
+        existing,reason,_=await refresh_member_access(context.bot,user,existing)
+        if reason:
+            await _reply_registration_reason(update,user,reason);return
         await update.message.reply_text(f"Member ID kamu: {existing['member_code']}. Buka /start untuk menu.")
         return
     actual=None
@@ -97,7 +105,7 @@ async def register_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         except Exception:
             reason="unavailable"
         if reason:
-            await update.message.reply_text(registration_message(reason));return
+            await _reply_registration_reason(update,user,reason);return
     try:
         code,_=await ensure_registered(user,activate=True,telegram_status=actual.status if actual else None)
     except Exception as exc:

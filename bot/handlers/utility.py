@@ -6,9 +6,10 @@ from telegram import Update
 from telegram.ext import ContextTypes
 from bot import database as db
 from bot.config import settings
-from bot.moderation_service import can_target,can_assign
-from bot.handlers.dashboard import DYNAMIC_CONFIG_DEFAULTS, set_dynamic_setting
-from bot.utils.group_sync import sync_telegram_group_admin
+from bot.moderation_service import can_target,can_assign,can_manage_mute
+from bot.lifecycle import registration_block_reason
+from bot.handlers.dashboard import DYNAMIC_CONFIG_DEFAULTS, can_set_config, set_dynamic_setting
+from bot.utils.group_sync import get_native_role, sync_telegram_group_admin
 from bot.utils.permissions import (
     ROLE_LEVELS,
     is_owner,
@@ -157,12 +158,16 @@ async def backup_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
 async def settings_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.message or db.POOL is None:
         return
+    if update.effective_chat.type != "private":
+        await update.message.reply_text("Lihat konfigurasi di chat pribadi bot.")
+        return
 
     async with db.POOL.acquire() as conn:
         rows = await conn.fetch("SELECT key, value FROM bot_settings")
         db_map = {r["key"]: r["value"] for r in rows}
 
-    merged = {**DYNAMIC_CONFIG_DEFAULTS, **db_map}
+    merged = {key: db_map.get(key, value) for key, value in DYNAMIC_CONFIG_DEFAULTS.items()
+              if can_set_config(update.effective_user, context.user_data.get("member"), key)}
     dyn_lines = [f"• <code>{k}</code>: <b>{html.escape(v)}</b>" for k, v in sorted(merged.items())]
 
     await update.message.reply_text(
@@ -182,12 +187,18 @@ async def settings_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 async def setconfig_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.message or not update.effective_user or db.POOL is None:
         return
+    if update.effective_chat.type != "private":
+        await update.message.reply_text("Ubah konfigurasi melalui chat pribadi bot.")
+        return
 
     if len(context.args) < 2:
-        valid_keys = "\n".join([f"• <code>{k}</code> (default: {v})" for k, v in DYNAMIC_CONFIG_DEFAULTS.items()])
+        valid_keys = "\n".join([f"• <code>{k}</code> (default: {v})" for k, v in DYNAMIC_CONFIG_DEFAULTS.items()
+                              if can_set_config(update.effective_user, context.user_data.get("member"), k)])
+        if can_set_config(update.effective_user, context.user_data.get("member"), "circle_rules"):
+            valid_keys += "\n• <code>circle_rules</code> (teks peraturan)"
         await update.message.reply_text(
             f"<b>Format:</b> <code>/setconfig [key] [value]</code>\n\n"
-            f"<b>Daftar Key:</b>\n{valid_keys}\n• <code>circle_rules</code> (teks peraturan)",
+            f"<b>Daftar Key:</b>\n{valid_keys}",
             parse_mode="HTML",
         )
         return
@@ -200,7 +211,10 @@ async def setconfig_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         await update.message.reply_text(f"Key <code>{html.escape(key)}</code> tidak dikenali.", parse_mode="HTML")
         return
 
-    if key in ("filter_enabled", "filter_auto_delete", "filter_notify_admin", "anti_link", "verification_gate", "auto_daily", "auto_backup"):
+    if not can_set_config(update.effective_user, context.user_data.get("member"), key):
+        await update.message.reply_text("Akses konfigurasi ditolak untuk role ini.")
+        return
+    if key in ("anti_flood", "filter_enabled", "filter_auto_delete", "filter_notify_admin", "anti_link", "verification_gate", "auto_daily", "auto_backup"):
         value = value.lower()
         if value not in ("on", "off"):
             await update.message.reply_text(f"Nilai untuk <code>{key}</code> harus <code>on</code> atau <code>off</code>.", parse_mode="HTML")
@@ -210,8 +224,8 @@ async def setconfig_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             await update.message.reply_text("Nilai <code>filter_min_level</code> harus 1, 2, 3, atau 4.", parse_mode="HTML")
             return
     elif key == "inactive_days_limit":
-        if not value.isdigit() or int(value) < 1:
-            await update.message.reply_text("Nilai <code>inactive_days_limit</code> harus angka minimal 1.", parse_mode="HTML")
+        if not value.isascii() or not value.isdigit() or len(value) > 4 or not 1 <= int(value) <= 3650:
+            await update.message.reply_text("Nilai <code>inactive_days_limit</code> harus angka 1–3650.", parse_mode="HTML")
             return
 
     async with db.POOL.acquire() as conn:
@@ -229,149 +243,120 @@ async def setconfig_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     )
 
 
-@require_role("Head Administrator")
-async def addadmin_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+async def role_assignment_options(context, actor, actor_record, target):
+    """Shared policy for role buttons and commands. Native ownership is checked live."""
+    if not target:
+        return [], "Anggota tidak ditemukan."
+    if target["status"] != "Active":
+        return [], "Target bukan anggota aktif."
+    uid = target["telegram_id"]
+    native = await get_native_role(context.bot, uid)
+    if native is None:
+        return [], "Status Telegram target belum bisa diverifikasi."
+    try:
+        reason = await registration_block_reason(native, uid)
+    except Exception:
+        return [], "Akses verifikasi target belum dapat dicek."
+    if reason:
+        return [], "Target belum memenuhi syarat keanggotaan Telegram."
+    if is_owner(uid):
+        return [], "Operator tetap Co-Founder; haknya tidak diubah oleh bot."
+    if uid == actor.id:
+        return [], "Role diri sendiri tidak dapat diubah melalui bot."
+
+    # A Founder created before a group transfer is not the actual owner.
+    # Only actual owner or operator can explicitly restore the former Founder
+    # to Member, and only after a live non-creator status check.
+    real_creator = native.status == "creator"
+    old_founder = target.get("role_name") == "Founder" or target.get("hierarchy_level") == 1
+    privileged = await can_manage_mute(context.bot, actor.id)
+    if old_founder and not real_creator:
+        return (["Member"], "Founder lama bukan pemilik grup saat ini; perbaikan eksplisit ke Member.") if privileged else ([], "Role Founder lama perlu diperbaiki operator/pemilik grup.")
+    if real_creator:
+        return (["Founder"], "Pemilik grup asli hanya dapat ber-role Founder.") if privileged else ([], "Founder hanya dapat diselaraskan oleh operator/pemilik grup.")
+    options = [
+        role for role, level in ROLE_LEVELS.items()
+        if role != "Founder"
+        and (native.status != "restricted" or role == "Member")
+        and can_assign(actor, actor_record, target, level)
+    ]
+    note = ("Target memiliki pembatasan Telegram; promosi admin dapat menghapusnya."
+            if native.status == "restricted" else "Role tersedia sesuai izin dan keanggotaan.")
+    return options, note
+
+
+async def _role_command(update, context, *, adding=False):
     if not update.message or not update.effective_user or db.POOL is None:
         return
-
     actor = update.effective_user
-    actor_member = context.user_data["member"]
     target = await resolve_target_member(update, context.args)
-
     if not target:
         await update.message.reply_text(
-            f"Format: <code>/addadmin [user/ID/{settings.member_id_prefix}-0002] [Role Opsional]</code>\n"
-            f"Contoh: <code>/addadmin @username Founder</code>",
-            parse_mode="HTML",
-        )
+            f"Format: <code>/{'addadmin' if adding else 'setrole'} [@user/ID/{settings.member_id_prefix}-0002] [Role]</code>\n"
+            "Contoh role: Administrator, Moderator atau Member.", parse_mode="HTML")
         return
-
+    target = dict(target)
     role_args = context.args if update.message.reply_to_message else context.args[1:]
-    requested_role = " ".join(role_args).strip() or "Administrator"
-
-    matched_role = next(
-        (r_name for r_name in ROLE_LEVELS if r_name.lower() == requested_role.lower()),
-        None,
-    )
-    if not matched_role or matched_role == "Member":
-        await update.message.reply_text(
-            "Role admin valid: <code>Founder</code>, <code>Co-Founder</code>, <code>Head Administrator</code>, "
-            "<code>Administrator</code>, <code>Moderator</code>",
-            parse_mode="HTML",
-        )
+    requested_role = " ".join(role_args).strip() or ("Administrator" if adding else "")
+    role = next((name for name in ROLE_LEVELS if name.casefold() == requested_role.casefold()), None)
+    if role is None or (adding and role == "Member"):
+        await update.message.reply_text("Role tidak valid untuk perintah ini. Buka /dashboard untuk pilihan yang sesuai.")
+        return
+    options, note = await role_assignment_options(context, actor, context.user_data.get("member"), target)
+    if role not in options:
+        await update.message.reply_text(f"Perubahan role ditolak. {note}")
         return
 
-    actor_lvl = 1 if is_owner(actor.id) else (actor_member["hierarchy_level"] or 6)
-    target_new_lvl = ROLE_LEVELS[matched_role]
-    if not can_assign(actor,actor_member,target,target_new_lvl):
-        await update.message.reply_text("Jabatan lu tidak cukup tinggi untuk mengangkat role tersebut.")
-        return
-
-    try:
-        native = await context.bot.get_chat_member(settings.main_group_id,target["telegram_id"])
-    except Exception:
-        await update.message.reply_text("Status Telegram target belum bisa diverifikasi.")
-        return
-    if (matched_role=="Founder") != (native.status=="creator"):
-        await update.message.reply_text("Founder khusus pemilik grup Telegram. Owner grup tidak boleh diturunkan lewat bot.")
-        return
-
-    async with db.POOL.acquire() as conn:
-        await conn.execute(
-            "UPDATE users SET role_id = (SELECT id FROM roles WHERE name = $1) WHERE id = $2",
-            matched_role,
-            target["id"],
-        )
-
-    sync_ok, sync_note = await sync_telegram_group_admin(context, target["telegram_id"], matched_role)
-
+    previous = target.get("role_name") or "Member"
+    # Promotions may grant meaningful Telegram powers. Verify native rights
+    # first; an unsuccessful promotion must never grant bot staff authority.
+    # If explicitly lowering a role, remove bot authority even if the native
+    # owner must still remove an admin that the bot cannot edit.
+    sync_ok, sync_note = await sync_telegram_group_admin(context, target["telegram_id"], role)
+    demoting = ROLE_LEVELS.get(previous, 6) < ROLE_LEVELS[role]
+    current_native = await get_native_role(context.bot,target["telegram_id"]) if demoting and not sync_ok else None
+    save = sync_ok or (demoting and current_native is not None and current_native.status!="creator" and not is_owner(target["telegram_id"]))
+    stored = False
+    if save:
+        try:
+            async with db.POOL.acquire() as conn:
+                result = await conn.execute(
+                    """UPDATE users SET role_id=(SELECT id FROM roles WHERE name=$1)
+                    WHERE id=$2 AND EXISTS (SELECT 1 FROM memberships m WHERE m.user_id=users.id AND m.status='Active')
+                    AND role_id IS NOT DISTINCT FROM (SELECT id FROM roles WHERE name=$3)""",
+                    role, target["id"], target.get("role_name"))
+                stored = result != "UPDATE 0"
+        except Exception:
+            stored = False
+    current = role if stored else previous
+    status_label = "Sinkron" if sync_ok and (stored or previous == role) else "Belum sinkron"
+    detail = sync_note
+    if not stored and save and previous != role:
+        detail += " Role bot belum tersimpan (data berubah/gagal); periksa ulang sebelum mencoba."
+    elif not sync_ok and not demoting and previous != role:
+        detail += " Role bot tidak dinaikkan."
+    elif not sync_ok and demoting and stored:
+        detail += " Hak bot sudah diturunkan; hak native perlu diselesaikan pemilik grup."
     await log_moderation_action(
-        context,
-        actor,
-        "ADMIN_ADDED",
+        context, actor, "ROLE_SYNC" if previous == role else "ROLE_CHANGE",
         target_tg_id=target["telegram_id"],
-        details=f"{target['member_code']} -> {matched_role} | {sync_note}",
-    )
+        details=f"{target['member_code']} {previous} -> {current} | {status_label} | {detail}")
     await update.message.reply_text(
-        f"<b>✅ ADMIN DITAMBAHKAN</b>\n\n"
-        f"• Anggota: <code>{target['member_code']}</code> (<b>{html.escape(target['display_name'])}</b>)\n"
-        f"• Jabatan Bot: <b>{matched_role}</b>\n"
-        f"• Status Telegram: <b>{'Sinkron' if sync_ok else 'Belum sinkron'}</b>\n{html.escape(sync_note)}",
-        parse_mode="HTML",
-    )
+        f"<b>{'ROLE DICEK' if previous == role else 'STATUS ROLE'}</b>\n\n"
+        f"• Anggota: <code>{html.escape(str(target['member_code']))}</code> (<b>{html.escape(target['display_name'])}</b>)\n"
+        f"• Role bot: <b>{html.escape(current)}</b>\n"
+        f"• Status Telegram: <b>{status_label}</b>\n{html.escape(detail)}",
+        parse_mode="HTML")
+
+
+@require_role("Head Administrator")
+async def addadmin_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await _role_command(update, context, adding=True)
 
 
 @require_role("Head Administrator")
 async def setrole_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not update.message or not update.effective_user or db.POOL is None:
-        return
-
-    actor = update.effective_user
-    actor_member = context.user_data["member"]
-    target = await resolve_target_member(update, context.args)
-
-    if not target:
-        await update.message.reply_text(
-            f"Format: <code>/setrole [user/ID/{settings.member_id_prefix}-0001] [Nama Role]</code>\n"
-            "Role valid: Founder, Co-Founder, Head Administrator, Administrator, Moderator, Member",
-            parse_mode="HTML",
-        )
-        return
-
-    role_args = context.args if update.message.reply_to_message else context.args[1:]
-    requested_role = " ".join(role_args).strip()
-
-    matched_role = next(
-        (r_name for r_name in ROLE_LEVELS if r_name.lower() == requested_role.lower()),
-        None,
-    )
-    if not matched_role:
-        await update.message.reply_text(
-            "Role tidak valid.\n"
-            "Pilihan: <code>Founder</code>, <code>Co-Founder</code>, <code>Head Administrator</code>, "
-            "<code>Administrator</code>, <code>Moderator</code>, <code>Member</code>",
-            parse_mode="HTML",
-        )
-        return
-
-    actor_lvl = 1 if is_owner(actor.id) else (actor_member["hierarchy_level"] or 6)
-    target_new_lvl = ROLE_LEVELS[matched_role]
-    if not can_assign(actor,actor_member,target,target_new_lvl):
-        await update.message.reply_text("Lu tidak bisa menetapkan jabatan yang setara atau lebih tinggi dari jabatan lu.")
-        return
-
-    try:
-        native = await context.bot.get_chat_member(settings.main_group_id,target["telegram_id"])
-    except Exception:
-        await update.message.reply_text("Status Telegram target belum bisa diverifikasi.")
-        return
-    if (matched_role=="Founder") != (native.status=="creator"):
-        await update.message.reply_text("Founder khusus pemilik grup Telegram. Owner grup tidak boleh diturunkan lewat bot.")
-        return
-
-    async with db.POOL.acquire() as conn:
-        await conn.execute(
-            "UPDATE users SET role_id = (SELECT id FROM roles WHERE name = $1) WHERE id = $2",
-            matched_role,
-            target["id"],
-        )
-
-    sync_ok, sync_note = await sync_telegram_group_admin(context, target["telegram_id"], matched_role)
-
-    await log_moderation_action(
-        context,
-        actor,
-        "ROLE_UPDATED",
-        target_tg_id=target["telegram_id"],
-        details=f"{target['member_code']} -> {matched_role} | {sync_note}",
-    )
-    await update.message.reply_text(
-        f"<b>✅ JABATAN DIPERBARUI</b>\n\n"
-        f"• Anggota: <code>{target['member_code']}</code> (<b>{html.escape(target['display_name'])}</b>)\n"
-        f"• Jabatan Bot: <b>{matched_role}</b>\n"
-        f"• Status Telegram: <b>{'Sinkron' if sync_ok else 'Belum sinkron'}</b>\n{html.escape(sync_note)}",
-        parse_mode="HTML",
-    )
+    await _role_command(update, context)
 
 
 @require_role("Moderator")

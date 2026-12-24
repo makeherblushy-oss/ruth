@@ -54,3 +54,16 @@ setting or the underlying PostgreSQL sequences.
 - /dashboard → Anggota → Daftar anggota → pilih anggota → Lainnya → Ubah role → pilih role → Konfirmasi.
 - Hak Restrict Members native tidak diberikan saat sinkronisasi role staff selain operator atau pemilik asli grup yang dilindungi. Hak ini juga memungkinkan ban/kick langsung di Telegram, jadi tindakan staff lain mengikuti izin bot.
 - Hak admin yang sudah aktif di Telegram tidak otomatis berubah: lakukan sinkronisasi ulang role yang sama. Bot harus memiliki hak Promote Members serta dapat mengedit admin terkait.
+
+## V1.2.1 Stability
+- Status anggota diperiksa terhadap Telegram; inaktivitas chat menjadi laporan aktivitas, tidak lagi mengunci akses. Member ID lama tidak diubah. Pemulihan /start tidak membuka ban atau sanksi aktif.
+- Gate menyimpan sesi dan izin sebelumnya sebelum membatasi member. Jika tombol awal gagal terkirim, /start atau /register menawarkan tombol yang sama; fase tidak pasti perlu pemeriksaan operator. Welcome, goodbye, dan flow masuk normal tetap.
+- Mute/unmute khusus operator dan pemilik grup asli. Status media-only tidak dianggap mute. Snapshot izin individual dan hasil Telegram dicatat; kick parsial tidak disamarkan sebagai sukses.
+- Role dan konfigurasi memakai izin konsisten pada tombol/command. Native role harus terverifikasi sebelum promosi internal. Hak admin lama perlu sinkronisasi eksplisit; tidak ada pencabutan massal.
+- Laporan dan warning detail/log sensitif berada di PM. Bantuan menyediakan pencarian serta form lapor anggota. Direktori dapat diketuk, pagination mempertahankan pencarian.
+- Join Christmas tetap terpisah dari Member Pass: PP Telegram atau upload foto/dokumen gambar dengan pemeriksaan anggota langsung, antrean render terbatas.
+- Unsent menggunakan aturan filter yang sama, recheck dua channel sebelum kirim, history pribadi, preview foto/audio, dan penanganan kiriman parsial tanpa retry buta.
+- Agenda memiliki siklus status, RSVP/batal, dan reservation reminder; scene mendukung keluar rekaman dan pemulihan ekspor; filter membaca entity URL, media, serta log nyata. Roleplay/FC lama tidak dihapus otomatis.
+- Snapshot JSON konsisten dan tidak membawa nonce verifikasi atau transcript; tetap bukan pengganti pg_dump. Simpan backup dengan aman.
+- Migrasi additive: verification_sessions.restriction_state, verification_sessions.previous_permissions dan moderation_operations.previous_permissions; tidak mereset data/ID/sequence. Membership tanpa row ditandai Inactive sampai lolos pemeriksaan asli.
+- Konfigurasi Railway IaC perlu migrasi terpisah melalui CLI Railway terkait project; railway.toml belum diubah agar deployment lama tidak berubah diam-diam. Uji PostgreSQL dan Telegram produksi masih diperlukan.

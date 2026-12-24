@@ -6,7 +6,7 @@ from bot import database as db
 from bot.config import settings
 from bot.moderation_service import can_target,change_restriction,target_chat,can_manage_mute
 from bot.utils.permissions import (
-    is_owner,
+    get_member_record, is_owner,
     log_moderation_action,
     require_member,
     require_role,
@@ -103,36 +103,28 @@ async def warn_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 async def warnings_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.message or db.POOL is None:
         return
-
-    target = await resolve_target_member(update, context.args) or context.user_data["member"]
-    async with db.POOL.acquire() as conn:
-        rows = await conn.fetch(
-            """
-            SELECT id, category, level, reason, created_at
-            FROM warnings
-            WHERE user_id = $1 AND active = TRUE
-            ORDER BY created_at DESC
-            LIMIT 15
-            """,
-            target["id"],
-        )
-
-    if not rows:
-        await update.message.reply_text(
-            f"<code>{target['member_code']}</code> tidak memiliki catatan warning aktif.",
-            parse_mode="HTML",
-        )
+    if update.effective_chat.type != "private":
+        await update.message.reply_text("Catatan warning tersedia di PM Ruthless.")
         return
-
-    lines = [
-        f"<b>{settings.circle_name} • WARNING RECORD</b>\n"
-        f"Target: <code>{target['member_code']}</code> ({len(rows)}/{settings.max_warnings})\n"
-    ]
-    for r in rows:
-        ts = r["created_at"].strftime("%d/%m")
-        lines.append(f"• <b>#{r['id']}</b> [{ts}] {html.escape(r['reason'])}")
-
-    await update.message.reply_text("\n".join(lines), parse_mode="HTML")
+    actor=context.user_data["member"]
+    target=await resolve_target_member(update, context.args) if context.args else actor
+    if not target:
+        await update.message.reply_text("Anggota tidak ditemukan.")
+        return
+    level=actor.get("hierarchy_level") or 6
+    if target["telegram_id"]!=update.effective_user.id and not (is_owner(update.effective_user.id) or level<=5):
+        await update.message.reply_text("Kamu hanya dapat melihat catatan warning milikmu sendiri.")
+        return
+    async with db.POOL.acquire() as conn:
+        rows=await conn.fetch("""SELECT id,reason,created_at FROM warnings
+            WHERE user_id=$1 AND active=TRUE ORDER BY created_at DESC,id DESC LIMIT 15""",target["id"])
+        total=await conn.fetchval("SELECT COUNT(*) FROM warnings WHERE user_id=$1 AND active=TRUE",target["id"])
+    if not rows:
+        await update.message.reply_text("Tidak ada catatan warning aktif.")
+        return
+    # Use plain text rather than truncating escaped entities.
+    await update.message.reply_text("\n".join([f"Warning aktif · {target['member_code']} ({total}/{settings.max_warnings})"]+
+        [f"• #{r['id']} · {r['created_at'].strftime('%d/%m')} · {(r['reason'] or '-')[:150]}" for r in rows]))
 
 
 @require_role("Moderator")
@@ -153,18 +145,13 @@ async def unwarn_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         return
 
     async with db.POOL.acquire() as conn:
-        last_warn_id = await conn.fetchval(
-            """
-            SELECT id FROM warnings
-            WHERE user_id = $1 AND active = TRUE
-            ORDER BY created_at DESC LIMIT 1
-            """,
-            target["id"],
-        )
+        last_warn_id=await conn.fetchval("""UPDATE warnings SET active=FALSE
+            WHERE id=(SELECT id FROM warnings WHERE user_id=$1 AND active=TRUE
+                ORDER BY created_at DESC,id DESC LIMIT 1 FOR UPDATE)
+            AND active=TRUE RETURNING id""",target["id"])
         if not last_warn_id:
             await update.message.reply_text("Target tidak memiliki warning aktif.")
             return
-        await conn.execute("UPDATE warnings SET active = FALSE WHERE id = $1", last_warn_id)
 
     await log_moderation_action(
         context,
@@ -336,43 +323,27 @@ async def slowmode_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 async def report_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.message or not update.effective_user or db.POOL is None:
         return
-
-    if not update.message.reply_to_message or not update.message.reply_to_message.from_user:
-        await update.message.reply_text("Balas pesan anggota yang bermasalah dengan <code>/report [alasan]</code>.", parse_mode="HTML")
+    if update.effective_chat.type != "private":
+        await update.message.reply_text("Laporan bersifat privat. Buka PM Ruthless → Bantuan, lalu /report [Member ID] [alasan]. Jangan tulis detail di grup.")
         return
-
-    reported_user = update.message.reply_to_message.from_user
-    reason = " ".join(context.args).strip() or "Laporan pelanggaran oleh anggota."
-
+    if len(context.args)<2:
+        await update.message.reply_text("Format: /report RTH-0002 alasan (atau pakai @username/Telegram ID). Identitas hanya untuk staff.")
+        return
+    target=await resolve_target_member(update,context.args)
+    if not target or target["telegram_id"]==update.effective_user.id:
+        await update.message.reply_text("Target laporan belum valid.")
+        return
+    reason=" ".join(context.args[1:]).strip()
+    if not reason or len(reason)>600:
+        await update.message.reply_text("Tulis alasan laporan 1–600 karakter.")
+        return
     async with db.POOL.acquire() as conn:
-        rep_id = await conn.fetchval(
-            """
-            INSERT INTO reports (reporter_id, reported_id, reason,chat_id)
-            VALUES ($1, $2, $3,$4)
-            RETURNING id
-            """,
-            update.effective_user.id,
-            reported_user.id,
-            reason,
-            target_chat(update),
-        )
-
-    await update.message.reply_text(
-        f"Laporan <b>#{rep_id}</b> tercatat dan diteruskan ke jajaran Staff.",
-        parse_mode="HTML",
-    )
+        rep_id=await conn.fetchval("""INSERT INTO reports (reporter_id,reported_id,reason,chat_id)
+            VALUES($1,$2,$3,$4) RETURNING id""",update.effective_user.id,target["telegram_id"],reason,settings.main_group_id)
+    await update.message.reply_text(f"Laporan #{rep_id} tercatat. Staff akan meninjaunya di panel.")
     try:
-        await context.bot.send_message(
-            chat_id=settings.log_group_id,
-            text=(
-                f"<b>{settings.circle_name} • INCOMING REPORT #{rep_id}</b>\n\n"
-                f"• Pelapor: {update.effective_user.mention_html()} (<code>{update.effective_user.id}</code>)\n"
-                f"• Terlapor: {reported_user.mention_html()} (<code>{reported_user.id}</code>)\n"
-                f"• Alasan: {html.escape(reason)}\n\n"
-                "<i>Tindak lanjuti langsung lewat tombol di /dashboard.</i>"
-            ),
-            parse_mode="HTML",
-        )
+        await context.bot.send_message(chat_id=settings.log_group_id,
+            text=f"Laporan #{rep_id} menunggu review. Buka /dashboard di PM.")
     except Exception:
         pass
 
@@ -380,6 +351,9 @@ async def report_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
 @require_role("Moderator")
 async def logs_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.message or db.POOL is None:
+        return
+    if update.effective_chat.type != "private":
+        await update.message.reply_text("Log staff hanya tersedia di PM.")
         return
 
     async with db.POOL.acquire() as conn:

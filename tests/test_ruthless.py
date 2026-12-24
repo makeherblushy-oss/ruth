@@ -4,6 +4,7 @@ import unittest
 from types import SimpleNamespace as S
 from unittest.mock import AsyncMock, patch
 from datetime import datetime, timezone
+from telegram import ChatPermissions
 
 # Offline fixtures only; never use a production token/database.
 for k,v in {
@@ -45,6 +46,7 @@ class FakeBot:
     def __init__(self,state="restricted",reject=False,right=True):
         self.state=state;self.reject=reject;self.right=right;self.calls=[]
     async def get_me(self):return S(id=99)
+    async def get_chat(self,chat):return S(permissions=ChatPermissions.all_permissions())
     async def get_chat_member(self,chat,uid):
         if uid==99:return S(status="administrator",can_restrict_members=self.right)
         return S(status=self.state,is_member=True,user=S(id=uid,is_bot=False,full_name="Fixture"),can_send_messages=self.state=="member")

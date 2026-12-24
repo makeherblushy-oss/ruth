@@ -196,7 +196,7 @@ async def event_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     raw_text = update.message.text or ""
     parts = raw_text.split(None, 1)
     payload = parts[1].strip() if len(parts) > 1 else ""
-    segments = [s.strip() for s in payload.split("|")]
+    segments = [s.strip() for s in payload.split("|", 2)]
 
     if len(segments) < 2 or not segments[0] or not segments[1]:
         await update.message.reply_text(
@@ -210,6 +210,8 @@ async def event_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     dt_str = segments[0]
     title = segments[1]
     description = segments[2] if len(segments) >= 3 and segments[2] else "-"
+    if len(description)>1000:
+        await update.message.reply_text("Deskripsi event maksimal 1.000 karakter.");return
 
     try:
         tz = ZoneInfo(settings.timezone)
@@ -264,11 +266,13 @@ async def events_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     async with db.POOL.acquire() as conn:
         rows = await conn.fetch(
             """
-            SELECT e.id, e.title, e.description, e.event_time, COUNT(a.id) AS hadir
+            SELECT e.id, e.title, e.description, e.event_time,
+                   CASE WHEN e.event_time <= NOW() THEN 'Ongoing' ELSE e.status END AS status,
+                   COUNT(a.id) FILTER (WHERE a.status='Present') AS hadir
             FROM events e
             LEFT JOIN attendance a ON a.event_id = e.id
-            WHERE e.event_time >= NOW() - INTERVAL '2 hours' AND e.status='Scheduled'
-            GROUP BY e.id, e.title, e.description, e.event_time
+            WHERE e.event_time > NOW() - INTERVAL '2 hours' AND e.status IN ('Scheduled','Ongoing')
+            GROUP BY e.id, e.title, e.description, e.event_time, e.status
             ORDER BY e.event_time ASC
             LIMIT 8
             """
@@ -283,62 +287,87 @@ async def events_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         local_str = r["event_time"].astimezone(tz).strftime("%d %b %Y • %H:%M")
         lines.append(
             f"• <b>#{r['id']} {html.escape(r['title'])}</b>\n"
-            f"  Waktu: <code>{local_str}</code> | Hadir: <b>{r['hadir']}</b>"
+            f"  {'Berlangsung' if r['status']=='Ongoing' else 'Terjadwal'} · <code>{local_str}</code> · RSVP: <b>{r['hadir']}</b>"
         )
 
     await update.message.reply_text(
         f"<b>{settings.circle_name} • AGENDA EVENT</b>\n\n"
         + "\n".join(lines)
-        + "\n\n<i>Konfirmasi hadir: /attendance [ID_Event]</i>",
+        + "\n\n<i>Konfirmasi sebelum mulai: /attendance [ID_Event] · batal: /attendance [ID_Event] cancel</i>",
         parse_mode="HTML",
     )
 
+
+async def cancel_attendance(ev_id: int, user_id: int) -> str:
+    """Serialize RSVP changes with event cancellation and start."""
+    async with db.POOL.acquire() as conn:
+        async with conn.transaction():
+            ev = await conn.fetchrow(
+                "SELECT id,title FROM events WHERE id=$1 AND event_time>NOW() AND status='Scheduled' FOR UPDATE", ev_id)
+            if not ev:
+                return "Event sudah dimulai/dibatalkan atau tidak ditemukan. RSVP tidak diubah."
+            result = await conn.execute(
+                "UPDATE attendance SET status='Cancelled' WHERE event_id=$1 AND user_id=$2 AND status='Present'", ev_id,user_id)
+    return "Konfirmasi hadir dibatalkan." if result != "UPDATE 0" else "Belum ada konfirmasi hadir."
 
 @require_member
 async def attendance_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.message or db.POOL is None:
         return
-
-    if not context.args or not context.args[0].isdigit():
-        await update.message.reply_text("Format: <code>/attendance [ID_Event]</code>", parse_mode="HTML")
+    if not context.args or not context.args[0].isdigit() or len(context.args[0])>9 or len(context.args)>2:
+        await update.message.reply_text("Format: /attendance [ID_Event] · batal: /attendance [ID_Event] cancel")
         return
-
-    ev_id = int(context.args[0])
-    member_rec = context.user_data["member"]
-
-    async with db.POOL.acquire() as conn:
-        ev = await conn.fetchrow("SELECT id, title FROM events WHERE id = $1 AND event_time>=NOW() AND status='Scheduled'", ev_id)
-        if not ev:
-            await update.message.reply_text(f"Event <b>#{ev_id}</b> tidak ditemukan.", parse_mode="HTML")
+    ev_id=int(context.args[0])
+    member=context.user_data["member"]
+    if len(context.args)==2:
+        if context.args[1].lower() not in ("cancel","batal"):
+            await update.message.reply_text("Gunakan /attendance [ID_Event] cancel untuk membatalkan.")
             return
+        await update.message.reply_text(await cancel_attendance(ev_id,member["id"]))
+        return
+    async with db.POOL.acquire() as conn:
+        async with conn.transaction():
+            ev=await conn.fetchrow("SELECT id,title FROM events WHERE id=$1 AND event_time>NOW() AND status='Scheduled' FOR UPDATE",ev_id)
+            if not ev:
+                await update.message.reply_text("Event tidak ditemukan, sudah dimulai, atau dibatalkan.");return
+            await conn.execute("""
+                INSERT INTO attendance (event_id,user_id,status) VALUES ($1,$2,'Present')
+                ON CONFLICT(event_id,user_id) DO UPDATE SET status='Present'
+            """,ev_id,member["id"])
+            total=await conn.fetchval("SELECT COUNT(*) FROM attendance WHERE event_id=$1 AND status='Present'",ev_id)
+    await update.message.reply_text(
+        f"<b>Konfirmasi hadir tercatat</b>\n{html.escape(ev['title'])} · #{ev_id}\n"
+        f"Total RSVP: {total}\nBatal: /attendance {ev_id} cancel",parse_mode="HTML")
 
-        exists = await conn.fetchval(
-            "SELECT id FROM attendance WHERE event_id = $1 AND user_id = $2",
-            ev_id,
-            member_rec["id"],
-        )
-        if exists:
-            await update.message.reply_text(
-                f"Kehadiran kamu untuk event <b>#{ev_id} {html.escape(ev['title'])}</b> sudah tercatat sebelumnya.",
+async def cancel_event(context, event_id: int) -> str:
+    """Cancel once and inform the same group, without private mass broadcasts."""
+    async with db.POOL.acquire() as conn:
+        async with conn.transaction():
+            ev=await conn.fetchrow("""
+                SELECT id,title,event_time FROM events WHERE id=$1
+                  AND status='Scheduled' AND event_time>NOW() FOR UPDATE
+            """,event_id)
+            if not ev:
+                return "Event sudah dibatalkan/dimulai atau tidak ada."
+            attendees=await conn.fetchval("SELECT COUNT(*) FROM attendance WHERE event_id=$1 AND status='Present'",event_id)
+            informed=await conn.fetchval("""
+                SELECT 1 FROM notifications
+                WHERE payload=$1 AND event_type IN ('EVENT_REMINDER','EVENT_REMINDER_PENDING','EVENT_REMINDER_UNCERTAIN')
+                LIMIT 1
+            """,str(event_id))
+            await conn.execute("UPDATE events SET status='Cancelled' WHERE id=$1",event_id)
+            await conn.execute("UPDATE attendance SET status='Cancelled' WHERE event_id=$1 AND status='Present'",event_id)
+    if attendees or informed:
+        try:
+            await context.bot.send_message(
+                settings.main_group_id,
+                f"<b>Agenda dibatalkan</b>\n#{event_id} · {html.escape(ev['title'])}\nKonfirmasi hadir otomatis dibatalkan.",
                 parse_mode="HTML",
             )
-            return
-
-        await conn.execute(
-            "INSERT INTO attendance (event_id, user_id, status) VALUES ($1, $2, 'Present') ON CONFLICT(event_id,user_id) DO NOTHING",
-            ev_id,
-            member_rec["id"],
-        )
-        total_hadir = await conn.fetchval("SELECT COUNT(*) FROM attendance WHERE event_id = $1", ev_id)
-
-    await update.message.reply_text(
-        f"<b>✅ ABSENSI TERCATAT</b>\n\n"
-        f"• Anggota: <code>{member_rec['member_code']}</code>\n"
-        f"• Event: <b>#{ev_id} {html.escape(ev['title'])}</b>\n"
-        f"• Total Konfirmasi Hadir: <b>{total_hadir}</b>",
-        parse_mode="HTML",
-    )
-
+        except Exception:
+            return "Event dan RSVP sudah dibatalkan. Pengiriman pemberitahuan grup belum pasti; cek grup sebelum mengirim ulang."
+        return "Event dan RSVP dibatalkan; grup sudah diberi tahu."
+    return "Event dibatalkan. Tidak ada RSVP atau reminder sebelumnya."
 
 @require_role("Moderator")
 async def inactive_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -349,11 +378,10 @@ async def inactive_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         days_limit = int(await get_dynamic_setting(conn, "inactive_days_limit") or "14")
         rows = await conn.fetch(
             """
-            SELECT u.member_code, u.display_name, u.message_count, COALESCE(m.status, 'Active') AS status
+            SELECT u.member_code, u.display_name, u.message_count, COALESCE(m.status, 'Inactive') AS status
             FROM users u
             LEFT JOIN memberships m ON m.user_id = u.id
-            WHERE COALESCE(m.status, 'Active') = 'Inactive'
-               OR (u.message_count = 0 AND u.joined_at <= NOW() - ($1 || ' days')::INTERVAL)
+            WHERE m.status='Active' AND u.last_active <= NOW() - ($1 || ' days')::INTERVAL
             ORDER BY u.id ASC
             LIMIT 20
             """,
@@ -361,15 +389,15 @@ async def inactive_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         )
 
     if not rows:
-        await update.message.reply_text(f"Tidak ada anggota inaktif (batas audit: {days_limit} hari).")
+        await update.message.reply_text(f"Tidak ada anggota aktif yang sepi aktivitas (batas audit: {days_limit} hari).")
         return
 
     lines = [
-        f"• <code>{r['member_code']}</code> {html.escape(r['display_name'])} — <b>{r['status']}</b> ({r['message_count']} msg)"
+        f"• <code>{r['member_code']}</code> {html.escape(r['display_name'])} — ({r['message_count']} pesan tercatat)"
         for r in rows
     ]
     await update.message.reply_text(
-        f"<b>{settings.circle_name} • AUDIT ANGGOTA INAKTIF (&gt;= {days_limit} HARI)</b>\n\n"
+        f"<b>{settings.circle_name} • AUDIT AKTIVITAS ANGGOTA (&gt;= {days_limit} HARI)</b>\n\n"
         + "\n".join(lines),
         parse_mode="HTML",
     )

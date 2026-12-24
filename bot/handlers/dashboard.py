@@ -3,7 +3,8 @@ from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import ContextTypes
 from bot import database as db
 from bot.config import settings
-from bot.utils.permissions import get_member_record, is_owner, log_moderation_action, require_role
+from bot.utils.permissions import ROLE_LEVELS, get_member_record, is_owner, log_moderation_action, require_role
+from bot.utils.group_sync import native_role_state, get_native_role
 from bot.utils.ui_helper import edit_tracked_panel, smart_render
 
 DYNAMIC_CONFIG_DEFAULTS: dict[str, str] = {
@@ -12,6 +13,7 @@ DYNAMIC_CONFIG_DEFAULTS: dict[str, str] = {
     "filter_auto_delete": "on",
     "filter_notify_admin": "on",
     "anti_link": "on",
+    "anti_flood": "on",
     "verification_gate": "on",
     "auto_daily": "on",
     "auto_backup": "on",
@@ -48,6 +50,34 @@ from zoneinfo import ZoneInfo
 def level_of(actor,rec):
     return 1 if is_owner(actor.id) else ((rec or {}).get("hierarchy_level") or 6)
 
+def can_set_config(actor, rec, key):
+    """One authority matrix for direct commands and dashboard confirmations."""
+    if key == "auto_backup":
+        return is_owner(actor.id)
+    if key == "circle_rules":
+        return level_of(actor, rec) <= 3
+    return key in DYNAMIC_CONFIG_DEFAULTS and level_of(actor, rec) <= 4
+
+
+async def staff_record(context, actor, record):
+    from bot.lifecycle import refresh_member_access
+    if not record:
+        return None
+    rec, reason, native = await refresh_member_access(context.bot, actor, dict(record))
+    if reason or not rec:
+        return None
+    rec = dict(rec)
+    if rec.get("status") != "Active":
+        return None
+    if is_owner(actor.id):
+        return rec
+    if native is None or native.status not in ("administrator", "creator"):
+        return None
+    if rec.get("role_name") == "Founder" and native.status != "creator":
+        return None
+    return rec if level_of(actor, rec) <= 5 else None
+
+
 def build_dashboard_home_keyboard(rec=None,priority=None):
     rows=[]
     if priority:rows.append([priority])
@@ -83,31 +113,56 @@ async def dashboard_cmd(update,context):
             reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Buka Ruthless",url=f"https://t.me/{me.username}?start=hub")]]))
         return
     context.user_data.pop("admin_awaiting",None);context.user_data.pop("mem_awaiting",None)
-    if context.user_data.get("unsent_draft"):context.user_data["unsent_draft"].pop("input",None)
+    if context.user_data.get("unsent_draft"):
+        context.user_data["unsent_draft"].pop("input",None)
+        context.user_data["unsent_draft"].pop("previewed",None)
     async with db.POOL.acquire() as conn:text,kb=await home_panel(conn,context.user_data.get("member"))
     sent=await update.message.reply_text(text,reply_markup=kb,parse_mode="HTML")
     context.user_data["ui_panel_msg_id"]=sent.message_id;context.user_data["ui_panel_chat_id"]=sent.chat_id
 
-async def _list_members(conn,offset=0,search="",restricted=False):
+def _staff_scope(context, restricted=False):
+    if "staff_list_scope" not in context.user_data:
+        context.user_data["staff_list_scope"] = {"restricted": restricted, "search": "", "offset": 0, "role": ""}
+    return context.user_data["staff_list_scope"]
+
+
+def _list_back(context):
+    scope = _staff_scope(context)
+    return f"dash:page:{scope['offset']}"
+
+
+async def _list_members(conn, offset=0, search="", restricted=False, role=""):
+    # User-entered % and _ are literal, not SQL wildcard controls.
+    pattern = "%" + search.lstrip("@").replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
     rows=await conn.fetch("""SELECT u.id,u.member_code,u.display_name,COALESCE(m.status,'Inactive') AS status
-        FROM users u LEFT JOIN memberships m ON u.id=m.user_id
+        FROM users u LEFT JOIN memberships m ON u.id=m.user_id LEFT JOIN roles r ON r.id=u.role_id
         WHERE (u.member_code ILIKE $1 OR u.display_name ILIKE $1 OR COALESCE(u.username,'') ILIKE $1)
         AND ($2::boolean=false OR m.status IN ('Restricted','Banned'))
-        ORDER BY u.id LIMIT 7 OFFSET $3""","%"+search.lstrip("@")+"%",restricted,offset)
+        AND ($4::text='' OR r.name=$4)
+        ORDER BY u.id LIMIT 7 OFFSET $3""",pattern,restricted,offset,role)
     btn=[[((r["member_code"] or "?")+" · "+r["display_name"][:24],f"dash:person:{r['id']}")] for r in rows[:6]]
     pages=[]
-    if offset:pages.append(("Sebelumnya",f"dash:list:{int(restricted)}:{max(0,offset-6)}"))
-    if len(rows)>6:pages.append(("Berikutnya",f"dash:list:{int(restricted)}:{offset+6}"))
+    if offset:pages.append(("Sebelumnya",f"dash:page:{max(0,offset-6)}"))
+    if len(rows)>6:pages.append(("Berikutnya",f"dash:page:{offset+6}"))
     if pages:btn.append(pages)
-    btn.append([("Cari anggota","dash:form:search")])
-    return f"<b>{'Sanksi aktif / tercatat' if restricted else 'Anggota'}</b>\n"+("Pilih anggota." if rows else "Tidak ada hasil."),keyboard(btn,"dash:moderation" if restricted else "dash:members")
+    btn.append([("Cari anggota","dash:form:search"),("Role","dash:rolefilter")])
+    if search or role:
+        btn.append([("Reset filter","dash:resetfilter")])
+    title="Sanksi aktif / tercatat" if restricted else "Anggota"
+    summary = (f"\nCari: {html.escape(search)}" if search else "") + (f"\nRole: {html.escape(role)}" if role else "")
+    return f"<b>{title}</b>{summary}\n" + ("Pilih anggota." if rows else "Tidak ada hasil."), keyboard(btn,"dash:moderation" if restricted else "dash:members")
+
+
+async def _render_staff_list(conn, context):
+    scope = _staff_scope(context)
+    return await _list_members(conn,scope["offset"],scope["search"],scope["restricted"],scope["role"])
 
 async def _person(conn,uid):
     row=await conn.fetchrow("""SELECT u.id,u.telegram_id,u.member_code,u.display_name,COALESCE(m.status,'Inactive') AS status,r.name AS role_name,r.hierarchy_level
         FROM users u LEFT JOIN roles r ON r.id=u.role_id LEFT JOIN memberships m ON m.user_id=u.id WHERE u.id=$1""",uid)
     return dict(row) if row else None
 
-def _actions(person,actor,rec,allow_mute=False):
+def _actions(person,actor,rec,allow_mute=False,role_options=()):
     rows=[]
     if can_target(actor,rec,person):
         rows.append([("Warn","dash:act:warn:"+str(person["id"])),("Unwarn","dash:act:unwarn:"+str(person["id"]))])
@@ -116,28 +171,34 @@ def _actions(person,actor,rec,allow_mute=False):
     if can_target(actor,rec,person,min_level=4):
         rows.append([("Ban","dash:act:ban:"+str(person["id"])),("Unban","dash:act:unban:"+str(person["id"]))])
         rows.append([("Kick","dash:act:kick:"+str(person["id"]))])
-    if can_target(actor,rec,person,min_level=3):
-        rows.append([("Ubah role","dash:roles:"+str(person["id"]))])
+    if role_options:
+        rows.append([("Ubah / sinkron role","dash:roles:"+str(person["id"]))])
     return rows
 
 async def _person_panel(context,uid,actor,rec,more=False):
+    from bot.handlers.utility import role_assignment_options
     async with db.POOL.acquire() as conn: person=await _person(conn,uid)
-    if not person:return "Anggota tidak ditemukan.",keyboard([],"dash:members")
-    try:
-        status=(await context.bot.get_chat_member(settings.main_group_id,person["telegram_id"])).status
-    except Exception: status="Belum dapat dicek"
-    text=(f"<b>{html.escape(person['display_name'])}</b> · <code>{person['member_code']}</code>\n"
-        f"Role: {html.escape(person['role_name'] or 'Member')}\nCircle: {person['status']}\nTelegram: {html.escape(status)}")
+    if not person:return "Anggota tidak ditemukan.",keyboard([],_list_back(context))
+    native=await get_native_role(context.bot,person["telegram_id"])
+    status=getattr(native,"status","Belum dapat dicek")
+    role_name=person["role_name"] or "Member"
+    sync_ok,sync_note=native_role_state(native,person["telegram_id"],role_name) if native else (False,"Belum terverifikasi.")
+    text=(f"<b>{html.escape(person['display_name'])}</b> · <code>{html.escape(str(person['member_code']))}</code>\n"
+        f"Role bot: {html.escape(role_name)}\nCircle: {html.escape(person['status'])}\nTelegram: {html.escape(status)}\n"
+        f"Hak native: {'Cocok' if sync_ok else 'Belum cocok'} · {html.escape(sync_note)}")
     allowed=await can_manage_mute(context.bot,actor.id)
-    all_rows=_actions(person,actor,rec,allowed)
+    role_options,_=await role_assignment_options(context,actor,rec,person) if level_of(actor,rec)<=3 else ([], "")
+    all_rows=_actions(person,actor,rec,allowed,role_options)
     if more:return text,keyboard(all_rows,f"dash:person:{uid}")
     primary=[]
     if can_target(actor,rec,person):
-        if allowed and status=="restricted":primary.append([("Pulihkan akses",f"dash:act:unmute:{uid}")])
-        elif allowed and status=="member":primary.append([("Mute",f"dash:act:mute:{uid}")])
+        if allowed and status=="restricted" and not getattr(native,"can_send_messages",False):
+            primary.append([("Pulihkan akses",f"dash:act:unmute:{uid}")])
+        elif allowed and (status=="member" or (status=="restricted" and getattr(native,"can_send_messages",False))):
+            primary.append([("Mute",f"dash:act:mute:{uid}")])
         primary.append([("Warn",f"dash:act:warn:{uid}")])
     if all_rows:primary.append([("Lainnya",f"dash:person_more:{uid}")])
-    return text,keyboard(primary,"dash:members")
+    return text,keyboard(primary,_list_back(context))
 
 FORM_CAPS={"search":64,"import":1500,"addword":128,"delword":128,"importwords":2000,"event":600,
     "announce":1000,"broadcast":1000,"welcome":1000,"bye":1000,"rules":2000,"config":120,"reason":500}
@@ -167,12 +228,14 @@ async def dashboard_callback(update,context):
         await q.answer("Buka /dashboard lagi di PM.",show_alert=True);return
     actor=q.from_user
     original=await get_member_record(actor.id)
-    rec=dict(original) if original else {}
+    rec=await staff_record(context,actor,original)
+    if not rec:
+        await q.answer("Akses staff tidak aktif atau hak Telegram belum terverifikasi.",show_alert=True);return
     lev=level_of(actor,rec)
-    if not is_owner(actor.id) and (lev>5 or rec.get("status")!="Active"):
-        await q.answer("Akses staff ditolak.",show_alert=True);return
     action=q.data
-    if context.user_data.get("unsent_draft"):context.user_data["unsent_draft"].pop("input",None)
+    if context.user_data.get("unsent_draft"):
+        context.user_data["unsent_draft"].pop("input",None)
+        context.user_data["unsent_draft"].pop("previewed",None)
     flow=flow_valid(context,"admin_awaiting",q.message.chat_id)
     if action not in ("dash:confirm",):
         context.user_data.pop("admin_awaiting",None)
@@ -184,17 +247,40 @@ async def dashboard_callback(update,context):
     elif action=="dash:moderation":
         text="<b>Moderasi</b>\nTangani laporan dan pelanggaran.\nCek status Telegram sebelum melakukan aksi."
         kb=keyboard([[("Laporan","dash:reports"),("Sanksi aktif","dash:list:1:0")],
-            [("Cari anggota","dash:form:search"),("Filter","dash:filter")],[("Saran & keluhan","dash:feedback")]],"dash:home")
+            [("Cari anggota","dash:search:1"),("Filter","dash:filter")],[("Saran & keluhan","dash:feedback")]],"dash:home")
     elif action=="dash:members":
         text="<b>Anggota</b>\nData anggota dan akses circle.\nMember lama bisa didata di sini."
-        rows=[[("Daftar anggota","dash:list:0:0"),("Cari","dash:form:search")]]
+        rows=[[("Daftar anggota","dash:list:0:0"),("Cari","dash:search:0")]]
         if lev<=4:rows.append([("Pendataan grup","dash:attendance_campaign")])
         if is_owner(actor.id):rows.append([("Import ID Telegram","dash:form:import")])
         kb=keyboard(rows,"dash:home")
     elif action.startswith("dash:list:"):
         try: _,_,r,p=action.split(":");offset=max(0,int(p));restricted=bool(int(r))
         except ValueError: offset=0;restricted=False
-        async with db.POOL.acquire() as conn:text,kb=await _list_members(conn,offset,context.user_data.get("staff_search","") if offset else "",restricted)
+        context.user_data["staff_list_scope"] = {"restricted":restricted,"search":"","offset":offset,"role":""}
+        async with db.POOL.acquire() as conn:text,kb=await _render_staff_list(conn,context)
+    elif action.startswith("dash:page:"):
+        try:offset=max(0,int(action.split(":")[-1]))
+        except ValueError:offset=0
+        _staff_scope(context)["offset"]=offset
+        async with db.POOL.acquire() as conn:text,kb=await _render_staff_list(conn,context)
+    elif action=="dash:resetfilter":
+        _staff_scope(context).update(search="",offset=0,role="")
+        async with db.POOL.acquire() as conn:text,kb=await _render_staff_list(conn,context)
+    elif action=="dash:rolefilter":
+        text="<b>Filter role</b>\nPilih role."
+        rows=[[("Semua role","dash:rolereset")]] + [[(name,f"dash:rolefilter:{level}")] for name,level in ROLE_LEVELS.items()]
+        kb=keyboard(rows,_list_back(context))
+    elif action.startswith("dash:rolefilter:") or action=="dash:rolereset":
+        role=next((name for name,level in ROLE_LEVELS.items() if str(level)==action.split(":")[-1]),"")
+        _staff_scope(context).update(role=role,offset=0)
+        async with db.POOL.acquire() as conn:text,kb=await _render_staff_list(conn,context)
+    elif action.startswith("dash:search:") or action=="dash:form:search":
+        if action.startswith("dash:search:"):
+            context.user_data["staff_list_scope"] = {"restricted":action.endswith(":1"),"search":"","offset":0,"role":""}
+        begin(context,"admin_awaiting","search",q)
+        text=f"<b>{FORM_LABELS['search']}</b>\nKetik di PM. Berlaku 5 menit."
+        kb=keyboard([[( "Batal", _list_back(context))]])
     elif action.startswith(("dash:person:","dash:person_more:")):
         try:uid=int(action.split(":")[-1])
         except ValueError:return
@@ -222,41 +308,54 @@ async def dashboard_callback(update,context):
     elif action.startswith("dash:roles:") and lev<=3:
         uid=int(action.split(":")[-1])
         async with db.POOL.acquire() as conn:target=await _person(conn,uid)
-        from bot.utils.permissions import ROLE_LEVELS
-        if not target or not can_target(actor,rec,target,min_level=3):
-            text="Target tidak valid."
-        else:
-            text=f"<b>Role {target['member_code']}</b>"
-            kb=keyboard([[(role,f"dash:role:{uid}:{idx}")] for role,idx in ROLE_LEVELS.items() if can_assign(actor,rec,target,idx)],f"dash:person:{uid}")
+        options,note=await utility.role_assignment_options(context,actor,rec,target)
+        text=f"<b>Role {html.escape(str(target['member_code']))}</b>\n{html.escape(note)}" if target else "Target tidak valid."
+        kb=keyboard([[(f"Sinkron ulang · {role}" if role==target.get("role_name") else role,f"dash:role:{uid}:{ROLE_LEVELS[role]}")] for role in options],f"dash:person:{uid}")
     elif action.startswith("dash:role:") and lev<=3:
         _,_,uid,idx=action.split(":");uid=int(uid);idx=int(idx)
-        from bot.utils.permissions import ROLE_LEVELS
         role=next((r for r,i in ROLE_LEVELS.items() if i==idx),None)
         async with db.POOL.acquire() as conn:target=await _person(conn,uid)
-        if role and can_assign(actor,rec,target,idx):
+        options,note=await utility.role_assignment_options(context,actor,rec,target)
+        if role and role in options:
             begin(context,"admin_awaiting","role",q)
             context.user_data["admin_awaiting"].update(uid=uid,value=role)
-            text=f"<b>Konfirmasi role</b>\n{target['member_code']} → {role}"
-            kb=keyboard([[("Konfirmasi","dash:confirm"),("Batal",f"dash:person:{uid}")]])
-    elif action=="dash:feedback":
-        async with db.POOL.acquire() as conn: rows=await conn.fetch("SELECT id,kind FROM member_feedback WHERE status='Open' ORDER BY id LIMIT 8")
+            text=f"<b>Konfirmasi role</b>\n{html.escape(str(target['member_code']))} → {html.escape(role)}\nHak Telegram akan dicek dan diselaraskan; bukan perubahan massal."
+            kb=keyboard([[( "Konfirmasi","dash:confirm"),("Batal",f"dash:person:{uid}")]])
+        else:
+            text=html.escape(note);kb=keyboard([],f"dash:person:{uid}")
+    elif action=="dash:feedback" or action.startswith("dash:feedbackpage:"):
+        page=max(0,int(action.split(":")[-1])) if action.startswith("dash:feedbackpage:") else 0
+        context.user_data["feedback_page"]=page
+        async with db.POOL.acquire() as conn: rows=await conn.fetch("SELECT id,kind FROM member_feedback WHERE status='Open' ORDER BY id LIMIT 9 OFFSET $1",page*8)
         text="<b>Saran & keluhan</b>\n"+("Pilih kasus." if rows else "Tidak ada kasus terbuka.")
-        kb=keyboard([[(f"#{r['id']} · {r['kind']}",f"dash:feedback_detail:{r['id']}")] for r in rows],"dash:moderation")
+        rows_btn=[[(f"#{r['id']} · {r['kind']}",f"dash:feedback_detail:{r['id']}")] for r in rows[:8]]
+        nav=[]
+        if page:nav.append(("Sebelumnya",f"dash:feedbackpage:{page-1}"))
+        if len(rows)>8:nav.append(("Berikutnya",f"dash:feedbackpage:{page+1}"))
+        if nav:rows_btn.append(nav)
+        kb=keyboard(rows_btn,"dash:moderation")
     elif action.startswith("dash:feedback_detail:"):
         fid=int(action.split(":")[-1])
         async with db.POOL.acquire() as conn: row=await conn.fetchrow("SELECT * FROM member_feedback WHERE id=$1",fid)
         if row:
             text=f"<b>#{fid} · {row['kind']}</b>\nPengirim: <code>{row['telegram_id']}</code>\n{html.escape(row['body'])}\nStatus: {row['status']}"
-            kb=keyboard([[("Tandai selesai",f"dash:feedback_close:{fid}")]] if row["status"]=="Open" else [],"dash:feedback")
+            kb=keyboard([[("Tandai selesai",f"dash:feedback_close:{fid}")]] if row["status"]=="Open" else [],f"dash:feedbackpage:{context.user_data.get('feedback_page',0)}")
     elif action.startswith("dash:feedback_close:"):
         fid=int(action.split(":")[-1]);begin(context,"admin_awaiting","close_feedback",q)
         context.user_data["admin_awaiting"].update(value="close",fid=fid)
         text=f"Tandai kasus #{fid} selesai?";kb=keyboard([[("Konfirmasi","dash:confirm"),("Batal","dash:feedback")]])
-    elif action=="dash:reports":
+    elif action=="dash:reports" or action.startswith("dash:reportpage:"):
+        page=max(0,int(action.split(":")[-1])) if action.startswith("dash:reportpage:") else 0
+        context.user_data["report_page"]=page
         async with db.POOL.acquire() as conn:
-            rows=await conn.fetch("SELECT id,reported_id,reason FROM reports WHERE status='Open' ORDER BY id LIMIT 8")
+            rows=await conn.fetch("SELECT id,reported_id,reason FROM reports WHERE status='Open' ORDER BY id LIMIT 9 OFFSET $1",page*8)
         text="<b>Laporan terbuka</b>\n"+("Pilih kasus untuk review." if rows else "Tidak ada laporan.")
-        kb=keyboard([[(f"#{r['id']} · {r['reason'][:24]}",f"dash:report:{r['id']}")] for r in rows],"dash:moderation")
+        rows_btn=[[(f"#{r['id']} · {r['reason'][:24]}",f"dash:report:{r['id']}")] for r in rows[:8]]
+        nav=[]
+        if page:nav.append(("Sebelumnya",f"dash:reportpage:{page-1}"))
+        if len(rows)>8:nav.append(("Berikutnya",f"dash:reportpage:{page+1}"))
+        if nav:rows_btn.append(nav)
+        kb=keyboard(rows_btn,"dash:moderation")
     elif action.startswith("dash:report:"):
         rid=int(action.split(":")[-1])
         async with db.POOL.acquire() as conn:report=await conn.fetchrow("SELECT * FROM reports WHERE id=$1",rid)
@@ -264,7 +363,7 @@ async def dashboard_callback(update,context):
             text=f"<b>Report #{rid}</b>\nTarget: <code>{report['reported_id']}</code>\n{html.escape(report['reason'])}"
             buttons=[("Warn","dash:case:warn:"+str(rid))]
             if await can_manage_mute(context.bot,actor.id):buttons.append(("Mute","dash:case:mute:"+str(rid)))
-            kb=keyboard([buttons,[("Tutup","dash:case:dismiss:"+str(rid))]],"dash:reports")
+            kb=keyboard([buttons,[("Tutup","dash:case:dismiss:"+str(rid))]],f"dash:reportpage:{context.user_data.get('report_page',0)}")
         else:text="Laporan sudah ditangani."
     elif action.startswith("dash:case:"):
         _,_,decision,rid=action.split(":");rid=int(rid)
@@ -277,21 +376,30 @@ async def dashboard_callback(update,context):
             kb=keyboard([[("Konfirmasi","dash:confirm"),("Batal",f"dash:report:{rid}")]])
     elif action=="dash:filter":
         text=await call_handler(filter_system.filterstatus_cmd,update,context)
-        rows=[[("Daftar kata","dash:wordlist")]]
+        rows=[[("Daftar kata","dash:wordlist"),("Log filter","dash:filterlogs:1")]]
         if lev<=4:rows += [[("Tambah","dash:form:addword"),("Hapus","dash:form:delword")],
             [("Import kata","dash:form:importwords"),("Pengaturan","dash:filter_toggles")]]
         kb=keyboard(rows,"dash:moderation")
-    elif action=="dash:wordlist":
-        text=await call_handler(filter_system.wordlist_cmd,update,context);kb=keyboard([],"dash:filter")
+    elif action=="dash:wordlist" or action.startswith(("dash:wordlist:","dash:filterlogs:")):
+        page=max(1,int(action.split(":")[-1])) if action!="dash:wordlist" else 1
+        logs=action.startswith("dash:filterlogs:")
+        render=filter_system.render_filterlog_page if logs else filter_system.render_wordlist_page
+        async with db.POOL.acquire() as conn:
+            text,page,total=await render(conn,page)
+        path="dash:filterlogs" if logs else "dash:wordlist"
+        nav=[]
+        if page>1:nav.append(("Sebelumnya",f"{path}:{page-1}"))
+        if page<total:nav.append(("Berikutnya",f"{path}:{page+1}"))
+        kb=keyboard([nav] if nav else [],"dash:filter")
     elif action=="dash:filter_toggles" and lev<=4:
         async with db.POOL.acquire() as conn:
-            keys=[("Filter","filter_enabled"),("Anti-link","anti_link"),("Auto-delete","filter_auto_delete"),("Notify staff","filter_notify_admin")]
+            keys=[("Filter","filter_enabled"),("Anti-link","anti_link"),("Anti-flood","anti_flood"),("Auto-delete","filter_auto_delete"),("Notify staff","filter_notify_admin")]
             rows=[[(f"{label}: {(await get_dynamic_setting(conn,key)).upper()}",f"dash:toggle:{key}")] for label,key in keys]
         text="<b>Pengaturan filter</b>";kb=keyboard(rows,"dash:filter")
     elif action.startswith("dash:toggle:") and lev<=4:
         key=action.split(":")[-1]
-        if key in ("filter_enabled","anti_link","filter_auto_delete","filter_notify_admin","verification_gate","auto_daily","auto_backup"):
-            if key=="auto_backup" and not is_owner(actor.id): text="Khusus owner."
+        if key in DYNAMIC_CONFIG_DEFAULTS and DYNAMIC_CONFIG_DEFAULTS[key] in ("on","off"):
+            if not can_set_config(actor,rec,key): text="Akses konfigurasi ditolak."
             else:
                 async with db.POOL.acquire() as conn:
                     current=await get_dynamic_setting(conn,key);new="off" if current=="on" else "on"
@@ -305,7 +413,7 @@ async def dashboard_callback(update,context):
         kb=keyboard(rows,"dash:home")
     elif action=="dash:events":
         async with db.POOL.acquire() as conn:
-            rows=await conn.fetch("SELECT id,title,event_time,status FROM events WHERE event_time>=NOW() ORDER BY event_time LIMIT 8")
+            rows=await conn.fetch("SELECT id,title,event_time,status FROM events WHERE event_time>=NOW() - interval '2 hours' ORDER BY event_time LIMIT 8")
         text="<b>Agenda</b>\n"+("\n".join(f"#{r['id']} · {html.escape(r['title'])} · {r['status']}" for r in rows) or "Belum ada agenda.")
         kb=keyboard([[(r["title"][:32],f"dash:event:{r['id']}")] for r in rows],"dash:agenda")
     elif action.startswith("dash:event:"):
@@ -313,7 +421,7 @@ async def dashboard_callback(update,context):
         async with db.POOL.acquire() as conn: ev=await conn.fetchrow("SELECT id,title,event_time,status,description FROM events WHERE id=$1",eid)
         if ev:
             text=f"<b>{html.escape(ev['title'])}</b>\n{ev['event_time'].astimezone(ZoneInfo(settings.timezone)).strftime('%d/%m %H:%M')} WIB · {ev['status']}\n{html.escape((ev['description'] or '')[:500])}"
-            kb=keyboard([[("Batalkan event",f"dash:cancel_event:{eid}")]] if lev<=4 and ev["status"]=="Scheduled" else [],"dash:events")
+            kb=keyboard([[("Batalkan event",f"dash:cancel_event:{eid}")]] if lev<=4 and ev["status"]=="Scheduled" and ev["event_time"]>datetime.now(ZoneInfo(settings.timezone)) else [],"dash:events")
         else:text="Event tidak ditemukan."
     elif action.startswith("dash:cancel_event:") and lev<=4:
         eid=int(action.split(":")[-1])
@@ -363,8 +471,8 @@ async def dashboard_callback(update,context):
         elif kind in ("reason","action","role"):
             async with db.POOL.acquire() as conn:target=await _person(conn,flow["uid"])
             if kind=="role":
-                from bot.utils.permissions import ROLE_LEVELS
-                if can_assign(actor,rec,target,ROLE_LEVELS.get(value,99)):
+                options,note=await utility.role_assignment_options(context,actor,rec,target)
+                if value in options:
                     text=await call_handler(utility.setrole_cmd,update,context,[target["member_code"],value])
                 else:text="Perubahan role ditolak."
             else:
@@ -375,7 +483,7 @@ async def dashboard_callback(update,context):
                 else:text="Akses target ditolak."
             kb=keyboard([[("Moderasi","dash:moderation")]],"dash:person:"+str(flow["uid"]))
         elif kind=="toggle" and lev<=4:
-            if flow["key"]!="auto_backup" or is_owner(actor.id):
+            if can_set_config(actor,rec,flow["key"]) and value in ("on","off"):
                 async with db.POOL.acquire() as conn:await set_dynamic_setting(conn,flow["key"],value)
                 text=f"Pengaturan {flow['key']} menjadi {value}."
         elif kind=="close_feedback" and lev<=5:
@@ -384,9 +492,7 @@ async def dashboard_callback(update,context):
             text="Kasus selesai." if result!="UPDATE 0" else "Kasus sudah ditutup."
             kb=keyboard([],"dash:feedback")
         elif kind=="cancel_event" and lev<=4:
-            async with db.POOL.acquire() as conn:
-                res=await conn.execute("UPDATE events SET status='Cancelled' WHERE id=$1 AND status='Scheduled'",flow["eid"])
-            text="Event dibatalkan." if res!="UPDATE 0" else "Event sudah tidak aktif."
+            text=await circle.cancel_event(context,flow["eid"])
             kb=keyboard([],"dash:events")
         elif kind=="campaign" and lev<=4:
             me=await context.bot.get_me()
@@ -442,16 +548,16 @@ async def handle_admin_interactive_input(update,context):
     if not update.message or not update.effective_chat or update.effective_chat.type!="private":return False
     flow=flow_valid(context,"admin_awaiting",update.effective_chat.id)
     if not flow or "value" in flow:return False
-    actor=update.effective_user;row=await get_member_record(actor.id);rec=dict(row) if row else {};lev=level_of(actor,rec)
+    actor=update.effective_user;row=await get_member_record(actor.id);rec=await staff_record(context,actor,row)
     kind=flow["kind"]
-    if lev>FORM_LEVELS.get(kind,0) or (not is_owner(actor.id) and rec.get("status")!="Active"):
+    if not rec or level_of(actor,rec)>FORM_LEVELS.get(kind,0):
         context.user_data.pop("admin_awaiting",None);return False
     val=(update.message.text or "").strip()
     if not val or len(val)>FORM_CAPS.get(kind,0):
         await update.message.reply_text("Input tidak valid atau terlalu panjang. Coba lagi.");return True
     if kind=="search":
-        context.user_data.pop("admin_awaiting",None);context.user_data["staff_search"]=val
-        async with db.POOL.acquire() as conn:text,kb=await _list_members(conn,0,val)
+        context.user_data.pop("admin_awaiting",None);_staff_scope(context).update(search=val,offset=0)
+        async with db.POOL.acquire() as conn:text,kb=await _render_staff_list(conn,context)
         await edit_tracked_panel(context,update.message,text,kb);return True
     if kind=="import":
         if not is_owner(actor.id):return False

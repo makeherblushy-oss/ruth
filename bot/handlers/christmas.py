@@ -4,12 +4,15 @@ import io
 import logging
 from datetime import date, datetime
 from pathlib import Path
+from time import monotonic
 from zoneinfo import ZoneInfo
 
 from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageOps, UnidentifiedImageError
 from telegram import InputFile
 
 from bot import database as db
+from bot.config import settings
+from bot.lifecycle import registration_block_reason, registration_message, text_access
 from bot.utils.panel_flow import begin, keyboard
 from bot.utils.permissions import get_member_record
 from bot.utils.ui_helper import edit_tracked_panel
@@ -24,6 +27,11 @@ FORMATS = {"frame": ("Frame PP", "frame.png"),
 STATIC = {"greeting": ("Greeting", "greeting.jpg"),
           "banner": ("Banner", "banner.jpg")}
 LOGGER = logging.getLogger(__name__)
+MAX_RENDER_JOBS = 2
+RENDER_COOLDOWN = 8
+_busy_users = set()
+IMAGE_MIMES = {"image/jpeg", "image/png", "image/webp"}
+IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp"}
 
 
 def today():
@@ -117,9 +125,67 @@ def compose(photo_bytes, overlay_path, mode="fit"):
     return result.getvalue()
 
 
-async def _active(user_id):
-    rec = await get_member_record(user_id)
-    return bool(rec and rec["status"] == "Active")
+async def _active(user_id, context):
+    """Fail closed if live group eligibility is unavailable or stale."""
+    try:
+        rec = await get_member_record(user_id)
+        if not rec or rec["status"] != "Active":
+            return False
+        actual = await context.bot.get_chat_member(settings.main_group_id, user_id)
+        return not await registration_block_reason(actual, user_id) and text_access(actual)
+    except Exception as exc:
+        LOGGER.warning("Christmas eligibility unavailable: %s", type(exc).__name__)
+        return False
+
+
+def _upload_media(msg):
+    if getattr(msg, "media_group_id", None):
+        raise ValueError("Kirim satu foto, bukan album.")
+    if getattr(msg, "photo", None):
+        return msg.photo[-1]
+    document = getattr(msg, "document", None)
+    if document:
+        mime = (document.mime_type or "").lower()
+        ext = Path(document.file_name or "").suffix.lower()
+        if mime in IMAGE_MIMES or (mime in {"", "application/octet-stream"} and ext in IMAGE_EXTENSIONS):
+            return document
+    raise ValueError("Kirim foto Telegram atau dokumen JPG, PNG, WebP (maksimal 10 MB).")
+
+
+async def _enqueue(context, chat_id, user_id, kind, loader, mode="fit"):
+    """Bound total concurrent jobs and never block Telegram polling on Pillow."""
+    if user_id in _busy_users:
+        raise ValueError("Artwork sebelumnya masih diproses.")
+    if monotonic() < context.user_data.get("christmas_next_render", 0):
+        raise ValueError("Tunggu 8 detik sebelum membuat artwork lain.")
+    if len(_busy_users) >= MAX_RENDER_JOBS:
+        raise ValueError("Antrean artwork penuh. Coba lagi sebentar.")
+    _busy_users.add(user_id)
+    context.user_data["christmas_next_render"] = monotonic() + RENDER_COOLDOWN
+
+    async def run():
+        try:
+            if not await _active(user_id, context):
+                raise PermissionError("Akses member belum aktif atau keanggotaan grup tidak bisa diverifikasi.")
+            data = await loader() if loader is not None else None
+            await _send_art(context, chat_id, user_id, kind, data, mode=mode)
+        except PermissionError:
+            await context.bot.send_message(chat_id, "Akses member belum aktif atau keanggotaan grup tidak bisa diverifikasi. Buka /start untuk cek status.")
+        except ValueError:
+            await context.bot.send_message(chat_id, "Foto belum bisa diproses. Pakai JPG, PNG, WebP maksimal 10 MB atau pilih foto lain.")
+        except Exception as exc:
+            LOGGER.warning("Christmas render rejected: %s", type(exc).__name__)
+            await context.bot.send_message(chat_id, "Artwork belum bisa dikirim. Coba lagi.")
+        finally:
+            _busy_users.discard(user_id)
+
+    try:
+        await context.bot.send_message(chat_id, "Artwork sedang diproses. Hasil akan dikirim ke chat ini.")
+        context.application.create_task(run())
+    except BaseException:
+        _busy_users.discard(user_id)
+        raise
+
 
 
 async def _download(bot, file_id, size=None):
@@ -149,7 +215,7 @@ async def _own_photo(context, user_id):
 
 
 async def _send_art(context, chat_id, user_id, kind, data=None, mode="cover"):
-    if not await _active(user_id):
+    if not await _active(user_id, context):
         raise PermissionError("Akses member tidak aktif.")
     if kind in FORMATS:
         name = FORMATS[kind][1]
@@ -157,7 +223,7 @@ async def _send_art(context, chat_id, user_id, kind, data=None, mode="cover"):
     else:
         name = STATIC[kind][1]
         payload = await asyncio.to_thread((ASSETS / name).read_bytes)
-    if not await _active(user_id):
+    if not await _active(user_id, context):
         raise PermissionError("Akses member tidak aktif.")
     await context.bot.send_document(chat_id=chat_id, document=InputFile(payload, filename=f"RUTHLESS_Christmas_{name}"))
 
@@ -178,8 +244,8 @@ async def cmd(update, context):
     if not available():
         await update.message.reply_text("Christmas Pack tersedia mulai 24 Desember 2026.")
         return
-    if not await _active(update.effective_user.id):
-        await update.message.reply_text("Akses member belum aktif. Buka /start untuk cek status.")
+    if not await _active(update.effective_user.id, context):
+        await update.message.reply_text("Akses member belum aktif atau keanggotaan grup tidak bisa diverifikasi. Buka /start untuk cek status.")
         return
     text, kb = menu()
     sent = await update.message.reply_text(text, reply_markup=kb, parse_mode="HTML")
@@ -189,6 +255,8 @@ async def cmd(update, context):
 async def action(query, context, value):
     if not available():
         return ("Christmas Pack tersedia mulai 24 Desember 2026.", keyboard([], "mem:home"))
+    if not await _active(query.from_user.id, context):
+        return ("Akses member belum aktif atau keanggotaan grup tidak bisa diverifikasi.", keyboard([], "mem:home"))
     parts = value.split(":")[2:]
     if not parts:
         return menu()
@@ -198,26 +266,25 @@ async def action(query, context, value):
         return format_menu(parts[0])
     if len(parts) == 1 and parts[0] in STATIC:
         try:
-            await _send_art(context, query.message.chat_id, query.from_user.id, parts[0])
+            await _enqueue(context, query.message.chat_id, query.from_user.id, parts[0], None)
             return menu()
-        except Exception as exc:
-            LOGGER.warning("Christmas artwork unavailable: %s", type(exc).__name__)
-            return ("Artwork belum bisa dikirim. Coba lagi.", menu()[1])
+        except ValueError as exc:
+            return (str(exc), menu()[1])
     if len(parts) == 2 and parts[1] in FORMATS:
         operation, kind = parts
         if operation in {"upload","upload_full"}:
             begin(context, "mem_awaiting", "christmas_photo", query)
             context.user_data["mem_awaiting"].update(format=kind, panel=query.message.message_id, mode="fit" if operation=="upload_full" else "cover")
-            return ("Kirim satu foto di chat ini (maksimal 10 MB).\nFoto tidak disimpan ke profil. Batal dengan tombol kembali.",
+            return ("Kirim satu foto atau dokumen JPG, PNG, WebP (maksimal 10 MB).\nFoto tidak disimpan ke profil. Batal dengan tombol kembali.",
                     keyboard([], f"mem:christmas:{kind}"))
         if operation in {"telegram", "ic", "ic_full", "overlay"}:
             try:
-                data = await _telegram_photo(context, query.from_user.id) if operation == "telegram" else await _own_photo(context, query.from_user.id) if operation in {"ic","ic_full"} else None
-                await _send_art(context, query.message.chat_id, query.from_user.id, kind, data, mode="fit" if operation in {"telegram","ic_full"} else "cover")
+                uid = query.from_user.id
+                loader = (lambda: _telegram_photo(context, uid)) if operation == "telegram" else (lambda: _own_photo(context, uid)) if operation in {"ic","ic_full"} else None
+                await _enqueue(context, query.message.chat_id, uid, kind, loader, mode="fit" if operation in {"telegram","ic_full"} else "cover")
                 return format_menu(kind)
-            except Exception as exc:
-                LOGGER.warning("Christmas artwork unavailable: %s", type(exc).__name__)
-                return ("Artwork belum bisa dibuat. Coba unggah satu foto baru.", format_menu(kind)[1])
+            except ValueError as exc:
+                return (str(exc), format_menu(kind)[1])
     return menu()
 
 
@@ -228,20 +295,18 @@ async def handle_upload(update, context, flow):
             or msg.chat_id != context.user_data.get("ui_panel_chat_id")):
         context.user_data.pop("mem_awaiting", None)
         return False
-    if not msg.photo or msg.media_group_id:
-        await msg.reply_text("Kirim satu foto Telegram, bukan album atau teks.")
+    if not await _active(update.effective_user.id, context):
+        context.user_data.pop("mem_awaiting", None)
+        await msg.reply_text("Akses member belum aktif atau keanggotaan grup tidak bisa diverifikasi.")
         return True
     try:
-        photo = msg.photo[-1]
-        data = await _download(context.bot, photo.file_id, photo.file_size)
-        await _send_art(context, msg.chat_id, update.effective_user.id, flow["format"], data, mode=flow.get("mode","cover"))
-    except PermissionError:
-        context.user_data.pop("mem_awaiting", None)
-        await msg.reply_text("Akses member tidak aktif.")
-        return True
-    except Exception as exc:
-        LOGGER.warning("Christmas upload rejected: %s", type(exc).__name__)
-        await msg.reply_text("Foto belum bisa diproses. Kirim satu foto lain, maksimal 10 MB.")
+        media = _upload_media(msg)
+        if media.file_size is not None and media.file_size > MAX_BYTES:
+            raise ValueError("Foto melebihi 10 MB.")
+        loader = lambda: _download(context.bot, media.file_id, media.file_size)
+        await _enqueue(context, msg.chat_id, update.effective_user.id, flow["format"], loader, mode=flow.get("mode","cover"))
+    except ValueError as exc:
+        await msg.reply_text(str(exc))
         return True
     context.user_data.pop("mem_awaiting", None)
     text, kb = format_menu(flow["format"])

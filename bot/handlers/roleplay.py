@@ -7,7 +7,7 @@ from telegram import Update
 from telegram.ext import ContextTypes
 from bot import database as db
 from bot.config import settings
-from bot.utils.permissions import get_member_record, require_member
+from bot.utils.permissions import get_member_record, require_member, resolve_target_member, log_moderation_action, is_owner
 
 _ACTIVE_SCENES: dict[int, dict] = {}
 
@@ -66,7 +66,7 @@ async def character_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         f"• Owner: <code>{member['member_code']}</code>\n"
         f"• Character: <b>{html.escape(char_name)}</b>\n"
         f"• Bio: <i>{html.escape(char_bio[:300])}</i>\n\n"
-        "<i>Nama karakter otomatis ditampilkan pada VIP Card (/card).</i>",
+        "<i>Nama pada Member Pass mengikuti nama profil. Ubah melalui Profil → Edit nama.</i>",
         parse_mode="HTML",
     )
 
@@ -120,9 +120,10 @@ async def claim_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             await conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(lower($1),0))",face_name)
             taken_by = await conn.fetchrow(
                 """
-                SELECT u.member_code, u.display_name
+                SELECT u.member_code, u.display_name, COALESCE(m.status,'Inactive') AS status
                 FROM faceclaims f
                 JOIN users u ON f.user_id = u.id
+                LEFT JOIN memberships m ON m.user_id=u.id
                 WHERE LOWER(f.face_name) = LOWER($1) AND f.user_id != $2
                 """,
                 face_name,
@@ -131,7 +132,8 @@ async def claim_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             if taken_by:
                 await update.message.reply_text(
                     f"Face Claim <b>{html.escape(face_name)}</b> sudah diklaim oleh "
-                    f"<code>{taken_by['member_code']}</code> ({html.escape(taken_by['display_name'])}).",
+                    f"<code>{taken_by['member_code']}</code> ({html.escape(taken_by['display_name'])})."
+                    + (" Pemilik sudah keluar/diban. Minta owner/operator meninjau pelepasan; data tidak dihapus otomatis." if taken_by["status"] in ("Left","Banned") else " Reservasi tidak hilang hanya karena jarang online."),
                     parse_mode="HTML",
                 )
                 return
@@ -152,21 +154,51 @@ async def claim_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     )
 
 
-@require_member
 async def unclaim_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not update.message or db.POOL is None:
+    """Self-release is available even after leaving. Staff release is explicit."""
+    if not update.message or not update.effective_user or db.POOL is None:
         return
+    actor=update.effective_user
+    target=await get_member_record(actor.id)
+    delegated=bool(context.args)
+    if delegated:
+        # Staff must positively identify and confirm an old claim; no automatic
+        # deletion based only on inactivity, restriction, or a stale DB state.
+        if update.effective_chat.type != "private":
+            await update.message.reply_text("Review klaim lama dilakukan di PM bot.");return
+        try:
+            allowed=is_owner(actor.id) or (await context.bot.get_chat_member(settings.main_group_id,actor.id)).status=="creator"
+        except Exception:
+            allowed=False
+        if not allowed:
+            await update.message.reply_text("Pelepasan klaim orang lain khusus owner grup/operator.");return
+        target=await resolve_target_member(update,context.args[:1])
+        if not target or len(context.args)!=2 or context.args[1].lower()!="confirm":
+            await update.message.reply_text("Format konfirmasi: /unclaim RTH-xxxx confirm");return
+        if target["telegram_id"]==settings.owner_id or target.get("status") not in ("Left","Banned"):
+            await update.message.reply_text("Hanya klaim member keluar/diban yang bisa ditinjau. Klaim member aktif/inaktif tetap aman.");return
+        try:
+            native=await context.bot.get_chat_member(settings.main_group_id,target["telegram_id"])
+        except Exception:
+            await update.message.reply_text("Status Telegram belum bisa dipastikan.");return
+        if native.status not in ("left","kicked"):
+            await update.message.reply_text("Target masih anggota grup; klaim dipertahankan.");return
+    if not target:
+        await update.message.reply_text("Belum ada identitas terdaftar.");return
 
-    member = context.user_data["member"]
     async with db.POOL.acquire() as conn:
-        res = await conn.execute("DELETE FROM faceclaims WHERE user_id = $1", member["id"])
-
-    if res == "DELETE 0":
-        await update.message.reply_text("Lu tidak memiliki Face Claim aktif untuk dilepas.")
-        return
-
-    await update.message.reply_text("Face Claim lu telah dilepas dan tersedia kembali.")
-
+        async with conn.transaction():
+            if delegated:
+                current=await conn.fetchval("SELECT status FROM memberships WHERE user_id=$1 FOR UPDATE",target["id"])
+                if current not in ("Left","Banned"):
+                    await update.message.reply_text("Status target sudah berubah; klaim dipertahankan.");return
+            claim=await conn.fetchval("DELETE FROM faceclaims WHERE user_id=$1 RETURNING face_name",target["id"])
+    if not claim:
+        await update.message.reply_text("Tidak ada Face Claim aktif untuk dilepas.");return
+    if delegated:
+        await log_moderation_action(context,actor,"FACECLAIM_RELEASED",target_tg_id=target["telegram_id"],
+                                    details=f"Face Claim dilepas setelah konfirmasi: {claim[:64]}")
+    await update.message.reply_text("Face Claim telah dilepas dan tersedia kembali.")
 
 @require_member
 async def claims_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -176,9 +208,10 @@ async def claims_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     async with db.POOL.acquire() as conn:
         rows = await conn.fetch(
             """
-            SELECT f.face_name, u.member_code, u.display_name
+            SELECT f.face_name, u.member_code, u.display_name, COALESCE(m.status,'Inactive') AS status
             FROM faceclaims f
             JOIN users u ON f.user_id = u.id
+            LEFT JOIN memberships m ON m.user_id=u.id
             ORDER BY f.face_name ASC
             LIMIT 50
             """
@@ -192,6 +225,7 @@ async def claims_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     for r in rows:
         lines.append(
             f"• <b>{html.escape(r['face_name'])}</b> — <code>{r['member_code']}</code> ({html.escape(r['display_name'])})"
+                     + (" · review staff" if r["status"] in ("Left","Banned") else "")
         )
 
     await update.message.reply_text("\n".join(lines), parse_mode="HTML")
@@ -287,9 +321,9 @@ async def startscene_cmd(update,context):
     async with db.POOL.acquire() as conn:
         async with conn.transaction():
             await conn.execute("SELECT pg_advisory_xact_lock($1::bigint)",chat_id)
-            active=await conn.fetchval("SELECT id FROM rp_scenes WHERE chat_id=$1 AND status='ACTIVE' ORDER BY id DESC LIMIT 1",chat_id)
+            active=await conn.fetchval("SELECT id FROM rp_scenes WHERE chat_id=$1 AND status IN ('ACTIVE','READY','EXPORTING') ORDER BY id DESC LIMIT 1",chat_id)
             if active:
-                await update.message.reply_text("Scene sudah aktif. /joinscene untuk ikut.");return
+                await update.message.reply_text(f"Scene #{active} belum selesai. /joinscene untuk ikut scene aktif, atau /endscene {active} untuk menutup/mengekspor.");return
             sid=await conn.fetchval("""INSERT INTO rp_scenes(chat_id,title,started_by,status,transcript)
                 VALUES($1,$2,$3,'ACTIVE','') RETURNING id""",chat_id,title,update.effective_user.id)
             await conn.execute("INSERT INTO rp_scene_participants(scene_id,telegram_id) VALUES($1,$2)",sid,update.effective_user.id)
@@ -305,40 +339,74 @@ async def joinscene_cmd(update,context):
             ON CONFLICT(scene_id,telegram_id) DO UPDATE SET active=true""",sid,update.effective_user.id)
     await update.message.reply_text("Kamu ikut scene. Pesan berikut direkam dan transcript dibagikan ke grup ini. /leavescene untuk berhenti.")
 
-@require_member
 async def leavescene_cmd(update,context):
-    if not update.message or update.effective_chat.type not in ("group","supergroup"):return
+    """An opt-out must work even for a muted, banned, or departed user."""
+    if not update.message or not update.effective_user or db.POOL is None:return
+    chat=update.effective_chat
+    if chat.type not in ("private","group","supergroup"):return
+    # A muted participant may only be able to reach the bot in PM.
+    chat_id=None if chat.type=="private" else chat.id
     async with db.POOL.acquire() as conn:
-        await conn.execute("""UPDATE rp_scene_participants p SET active=false FROM rp_scenes s
-            WHERE p.scene_id=s.id AND s.chat_id=$1 AND s.status='ACTIVE' AND p.telegram_id=$2""",update.effective_chat.id,update.effective_user.id)
-    await update.message.reply_text("Pesan berikutnya tidak direkam.")
+        result=await conn.execute("""UPDATE rp_scene_participants p SET active=false FROM rp_scenes s
+            WHERE p.scene_id=s.id AND ($1::bigint IS NULL OR s.chat_id=$1)
+              AND s.status='ACTIVE' AND p.telegram_id=$2 AND p.active=true""",chat_id,update.effective_user.id)
+    await update.message.reply_text("Pesan berikutnya tidak direkam." if result!="UPDATE 0" else "Tidak ada scene aktif yang sedang merekam pesanmu.")
 
 @require_member
 async def endscene_cmd(update,context):
-    if not update.message or update.effective_chat.type not in ("group","supergroup"):return
+    if not update.message or update.effective_chat.type not in ("group","supergroup") or db.POOL is None:return
     chat_id=update.effective_chat.id
+    requested=None
+    retry=False
+    if context.args:
+        if (not context.args[0].isdigit() or len(context.args[0])>9 or len(context.args)>2
+                or (len(context.args)==2 and context.args[1].lower()!="retry")):
+            await update.message.reply_text("Format: /endscene [ID] · setelah memastikan file belum terkirim: /endscene [ID] retry");return
+        requested=int(context.args[0])
+        retry=len(context.args)==2
     async with db.POOL.acquire() as conn:
-        session=await conn.fetchrow("SELECT * FROM rp_scenes WHERE chat_id=$1 AND status IN ('ACTIVE','READY') ORDER BY id DESC LIMIT 1",chat_id)
-        if not session:await update.message.reply_text("Tidak ada scene aktif.");return
-        rec=context.user_data["member"]
-        if session["started_by"]!=update.effective_user.id and (rec["hierarchy_level"] or 6)>4:
-            await update.message.reply_text("Hanya host atau admin yang bisa mengakhiri scene.");return
-        await conn.execute("UPDATE rp_scenes SET status='READY',ended_at=NOW() WHERE id=$1",session["id"])
-    if session["transcript"]:
-        buf=io.BytesIO(session["transcript"].encode());buf.name=f"scene_{session['id']}.txt"
-        try:await update.message.reply_document(buf,caption=f"Scene {session['title']}")
-        except Exception:
-            await update.message.reply_text("Ekspor belum terkirim. Data tetap tersimpan, ulangi /endscene.");return
-    else:await update.message.reply_text("Scene berakhir tanpa pesan terekam.")
-    async with db.POOL.acquire() as conn:
-        await conn.execute("UPDATE rp_scenes SET status='CLOSED',transcript='' WHERE id=$1",session["id"])
+        async with conn.transaction():
+            # Lock chat to coordinate ending and starting scene; claim export
+            # before releasing DB, so concurrent handlers do not duplicate files.
+            await conn.execute("SELECT pg_advisory_xact_lock($1::bigint)",chat_id)
+            session=await conn.fetchrow("""SELECT * FROM rp_scenes WHERE chat_id=$1 AND status IN ('ACTIVE','READY','EXPORTING')
+                AND ($2::int IS NULL OR id=$2) ORDER BY CASE WHEN status='READY' THEN 0 WHEN status='EXPORTING' THEN 1 ELSE 2 END,id ASC LIMIT 1 FOR UPDATE""",chat_id,requested)
+            if not session:await update.message.reply_text("Tidak ada scene yang menunggu penutupan.");return
+            rec=context.user_data["member"]
+            if session["started_by"]!=update.effective_user.id and (rec["hierarchy_level"] or 6)>4:
+                await update.message.reply_text("Hanya host atau admin yang bisa mengakhiri scene.");return
+            sid=session["id"]
+            if session["status"]=="EXPORTING":
+                if not retry:
+                    await update.message.reply_text(f"Ekspor scene #{sid} sedang diproses atau belum pasti. Cek grup. Jika dokumen memang belum terkirim, /endscene {sid} retry.");return
+            await conn.execute("UPDATE rp_scenes SET status='EXPORTING',ended_at=COALESCE(ended_at,NOW()) WHERE id=$1",sid)
+        # Hold a row lock during the bounded send: explicit retries cannot
+        # race with a still-running network request.
+        async with conn.transaction():
+            locked=await conn.fetchrow("SELECT id,status,transcript,title FROM rp_scenes WHERE id=$1 FOR UPDATE",sid)
+            if not locked or locked["status"]!="EXPORTING":return
+            if locked["transcript"]:
+                buf=io.BytesIO(locked["transcript"].encode());buf.name=f"scene_{sid}.txt"
+                try:
+                    await update.message.reply_document(buf,caption=f"Scene {locked['title']}",read_timeout=20,write_timeout=20,connect_timeout=10)
+                except Exception as exc:
+                    from telegram.error import BadRequest, Forbidden
+                    definitely_failed=isinstance(exc,(BadRequest,Forbidden))
+                    if definitely_failed:
+                        await conn.execute("UPDATE rp_scenes SET status='READY' WHERE id=$1",sid)
+                    tip=(f"/endscene {sid}" if definitely_failed else f"cek grup dahulu, lalu /endscene {sid} retry jika belum terkirim")
+                    await update.message.reply_text(f"Ekspor belum berhasil dipastikan. Data tetap tersimpan; {tip}.");return
+            else:
+                await update.message.reply_text("Scene berakhir tanpa pesan terekam.")
+            await conn.execute("UPDATE rp_scenes SET status='CLOSED',transcript='' WHERE id=$1",sid)
 
 @require_member
 async def archive_cmd(update,context):
-    if not update.message:return
+    if not update.message or db.POOL is None:return
     async with db.POOL.acquire() as conn:
-        row=await conn.fetchrow("SELECT title,status FROM rp_scenes WHERE chat_id=$1 AND status IN ('ACTIVE','READY') ORDER BY id DESC LIMIT 1",update.effective_chat.id)
-    await update.message.reply_text(f"Scene: {row['title']} · {row['status']}" if row else "Tidak ada scene aktif.")
+        rows=await conn.fetch("SELECT id,title,status FROM rp_scenes WHERE chat_id=$1 AND status IN ('ACTIVE','READY','EXPORTING') ORDER BY id ASC LIMIT 10",update.effective_chat.id)
+    lines=[f"#{row['id']} · {row['title']} · {row['status']}" for row in rows]
+    await update.message.reply_text("\n".join(lines) + "\nGunakan /endscene [ID] untuk ekspor yang tertunda." if lines else "Tidak ada scene aktif atau ekspor tertunda.")
 
 async def record_rp_scene_message(update,context):
     if not update.message or not update.effective_user or not update.effective_chat or update.effective_chat.type not in ("group","supergroup") or db.POOL is None:return

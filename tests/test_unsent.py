@@ -139,8 +139,10 @@ class TestPublication(unittest.IsolatedAsyncioTestCase):
         with patch.object(mf,"prepare_audio",AsyncMock(return_value=BytesIO(b"fixture"))):
             result=await mf.publish(self.bot,777,{**self.d,"song":None,"audio":"audio"},self.ch)
         self.assertIn("soundtrack tambahan gagal",result)
-        self.bot.edit_message_caption.assert_awaited_once()
-        self.assertIn("Send yours via",self.bot.edit_message_caption.await_args.kwargs["caption"])
+        # The primary is always readable; rejected audio must not require
+        # another successful edit before the text becomes visible.
+        self.bot.edit_message_caption.assert_not_awaited()
+        self.assertIn("Send yours via",self.bot.send_photo.await_args.kwargs["caption"])
         self.assertTrue(any("partial" in a for q,a in self.store.queries))
         self.bot.send_photo.assert_awaited_once()
 
@@ -236,7 +238,12 @@ class TestPublication(unittest.IsolatedAsyncioTestCase):
         with patch.object(mf,"prepare_audio",AsyncMock(return_value=BytesIO(b"fixture"))):
             result=await mf.publish(self.bot,777,{**self.d,"audio":"fixture","song":None},self.ch)
         self.assertIn("Menfess terbit",result)
-        self.bot.send_photo.assert_awaited_once_with(self.ch.id,self.d["photo"])
+        self.bot.send_photo.assert_awaited_once()
+        self.assertEqual(self.bot.send_photo.await_args.args,(self.ch.id,self.d["photo"]))
+        self.assertIn("&lt;hello&gt;",self.bot.send_photo.await_args.kwargs["caption"])
+        self.bot.edit_message_caption.assert_awaited_once()
+        self.assertEqual(self.bot.edit_message_caption.await_args.kwargs["caption"],"")
+        self.assertEqual(self.bot.edit_message_caption.await_args.kwargs["message_id"],13)
         kw=self.bot.send_audio.await_args.kwargs
         self.assertEqual(kw["reply_to_message_id"],13)
         self.assertIn("&lt;hello&gt;",kw["caption"])
